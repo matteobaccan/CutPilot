@@ -64,7 +64,7 @@ jobs:
         run: chmod +x scripts/build.sh && ./scripts/build.sh --skip-tests --dist
 
       - name: Caricamento artefatto release
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cutpilot-${{ matrix.platform }}
           path: dist/*
@@ -77,7 +77,7 @@ jobs:
       contents: write
     steps:
       - name: Scaricamento artefatti compilati
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
