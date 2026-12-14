@@ -1,8 +1,13 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Matteo Baccan
+# https://github.com/matteobaccan/CutPilot
+
 name: Build CutPilot
 
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
@@ -63,3 +68,27 @@ jobs:
         with:
           name: cutpilot-${{ matrix.platform }}
           path: dist/*
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Scaricamento artefatti compilati
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Pubblicazione GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --title "CutPilot $TAG" --generate-notes
+          fi

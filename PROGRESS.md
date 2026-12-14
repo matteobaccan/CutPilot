@@ -1,3 +1,9 @@
+<!--
+SPDX-License-Identifier: MIT
+Copyright (c) 2026 Matteo Baccan
+https://github.com/matteobaccan/CutPilot
+-->
+
 # Stato Avanzamento Progetto (CutPilot — ex `autovideo`)
 
 Ultimo aggiornamento: **2026-12-14**

@@ -1,3 +1,9 @@
+<!--
+SPDX-License-Identifier: MIT
+Copyright (c) 2026 Matteo Baccan
+https://github.com/matteobaccan/CutPilot
+-->
+
 # Idee di Sviluppo e Miglioramenti (`autovideo`)
 
 Data: **2026-12-13**

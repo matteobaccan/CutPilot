@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Matteo Baccan
+// https://github.com/matteobaccan/CutPilot
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;

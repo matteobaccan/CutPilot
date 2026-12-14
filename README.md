@@ -1,3 +1,9 @@
+<!--
+SPDX-License-Identifier: MIT
+Copyright (c) 2026 Matteo Baccan
+https://github.com/matteobaccan/CutPilot
+-->
+
 <p align="center">
   <img src="assets/branding/logo.png" alt="CutPilot — Editor Video AI Locale" width="520">
 </p>
@@ -48,13 +54,13 @@ Strumento CLI nativo in **Rust** per montare automaticamente video parlati (*tal
    - **Inga**: posizionato in `tool/inga.exe` (o nel `PATH`). I modelli Hugging Face vengono risolti tramite la cache locale (es. `HF_HUB_CACHE`).
    - Verifica il rilevamento completo dell'ambiente:
      ```powershell
-     .\target\release\cutpilot.exe check
+     cutpilot check
      ```
 3. **Compila l'eseguibile nativo**:
    ```powershell
    cargo build --release
    ```
-   L'eseguibile viene generato in `target\release\cutpilot.exe` (Windows) o `target/release/cutpilot` (macOS/Linux).
+   L'eseguibile viene generato in `target\release\cutpilot.exe` (Windows) o `target/release/cutpilot` (macOS/Linux); gli esempi sotto presuppongono che `cutpilot` sia nel `PATH` (o estratto dal pacchetto di release).
 4. **Configurazione locale (`.env`, escluso da Git)**:
    ```powershell
    Copy-Item .env.example .env
@@ -93,18 +99,18 @@ Strumento CLI nativo in **Rust** per montare automaticamente video parlati (*tal
 
 ### Verifica ambiente (`check`)
 ```powershell
-.\target\release\cutpilot.exe check
+cutpilot check
 ```
 
 ### Pipeline completa in un comando (`run`)
 Montaggio standard (`--preset standard`: densità `balanced`, `2.0s–3.2s`, Quote Card post-parlato e sottotitoli impressi):
 ```powershell
-.\target\release\cutpilot.exe run mio_video.mp4 --cut-silences --subtitles -o risultato.mp4
+cutpilot run mio_video.mp4 --cut-silences --subtitles -o risultato.mp4
 ```
 
 Stile YouTube ad alta ritenzione (`--preset youtube-punchy`: attiva automaticamente `--density rich`, ritmo adattivo `1–2` clip da `2.0s–3.5s`, slide RSVP + card scure `ImpactWord`, `--punch-in`, auto-rilevamento di `intro.mp4`/`outro.mp4` nella cartella del video con Hook iniziale):
 ```powershell
-.\target\release\cutpilot.exe run mio_video.mp4 --cut-silences --preset youtube-punchy --bgm musica.mp3 --bgm-volume -22 -o risultato.mp4
+cutpilot run mio_video.mp4 --cut-silences --preset youtube-punchy --bgm musica.mp3 --bgm-volume -22 -o risultato.mp4
 ```
 
 Opzioni principali personalizzabili (su `run`, `resolve` o `render`):
@@ -126,37 +132,41 @@ Opzioni principali personalizzabili (su `run`, `resolve` o `render`):
 Altri esempi rapidi:
 ```powershell
 # Solo taglio silenzi e sottotitoli (.ass impressi + .srt esterno)
-.\target\release\cutpilot.exe run mio_video.mp4 --cut-silences --no-broll --subtitles --export-srt -o risultato.mp4
+cutpilot run mio_video.mp4 --cut-silences --no-broll --subtitles --export-srt -o risultato.mp4
 
 # Solo clip locali (senza API stock)
-.\target\release\cutpilot.exe run mio_video.mp4 --local-only --broll-dir D:\MieClip -o risultato.mp4
+cutpilot run mio_video.mp4 --local-only --broll-dir D:\MieClip -o risultato.mp4
 ```
 
 ### Risoluzione clip su un piano esistente (`resolve`)
 Cerca e scarica le clip B-roll aggiornando `resolved_broll` in un piano JSON già generato, senza rieseguire STT o LLM:
 ```powershell
-.\target\release\cutpilot.exe resolve piano.json --preset youtube-punchy
+cutpilot resolve piano.json --preset youtube-punchy
 # Altre opzioni: --broll-clips 2, --vision-model <modello>, --no-vision, --local-only, --broll-dir D:\MieClip, -o out.json
 ```
 
 ### Rendering da piano (`render`)
 Esporta il video finale a partire da un `piano.json` risolto (eventualmente modificato a mano):
 ```powershell
-.\target\release\cutpilot.exe render piano.json --hook --intro intro.mp4 --outro outro.mp4 -o risultato.mp4
+cutpilot render piano.json --hook --intro intro.mp4 --outro outro.mp4 -o risultato.mp4
 ```
 
 ### Esempio di workflow modulare passo-passo
 ```powershell
 # 1. Taglio silenzi
-.\target\release\cutpilot.exe run "video\input.mp4" --cut-silences --no-broll -o "output\01_cut.mp4"
+cutpilot run "video\input.mp4" --cut-silences --no-broll -o "output\01_cut.mp4"
+
 # 2. Trascrizione Inga salvata con WordTimestamp (riusabile senza rieseguire STT)
-.\target\release\cutpilot.exe run "output\01_cut.mp4" --no-broll --save-transcript "output\02_transcript.json" --subtitles --export-srt -o "output\02_sub.mp4"
+cutpilot run "output\01_cut.mp4" --no-broll --save-transcript "output\02_transcript.json" --subtitles --export-srt -o "output\02_sub.mp4"
+
 # 3. Regia 2-pass ricca + selezione Vision + packaging automatico (Hook -> Intro -> Main -> Outro)
-.\target\release\cutpilot.exe run "output\01_cut.mp4" --from-transcript "output\02_transcript.json" --preset youtube-punchy --density rich --hook --intro "video\intro.mp4" --outro "video\outro.mp4" --plan-only "output\03_plan.json"
+cutpilot run "output\01_cut.mp4" --from-transcript "output\02_transcript.json" --preset youtube-punchy --density rich --hook --intro "video\intro.mp4" --outro "video\outro.mp4" --plan-only "output\03_plan.json"
+
 # 4. Eventuale ri-risoluzione B-roll su piano esistente
-.\target\release\cutpilot.exe resolve "output\03_plan.json" --preset youtube-punchy
+cutpilot resolve "output\03_plan.json" --preset youtube-punchy
+
 # 5. Composizione finale
-.\target\release\cutpilot.exe render "output\03_plan.json" --hook -o "output\03_final.mp4"
+cutpilot render "output\03_plan.json" --hook -o "output\03_final.mp4"
 ```
 
 ---

@@ -1,4 +1,8 @@
-﻿[CmdletBinding()]
+﻿# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Matteo Baccan
+# https://github.com/matteobaccan/CutPilot
+
+[CmdletBinding()]
 param(
     [string]$Target = "",
     [switch]$SkipTests,
@@ -42,6 +46,17 @@ try {
                 $umLib = Join-Path $kitVer.FullName "um\$archDir"
                 $ucrtLib = Join-Path $kitVer.FullName "ucrt\$archDir"
                 $env:LIB = "$msvcLib;$umLib;$ucrtLib"
+            }
+        }
+        $msvcInc = Join-Path $msvcVerDir.FullName "include"
+        $kitsIncRoot = "C:\Program Files (x86)\Windows Kits\10\Include"
+        if (Test-Path $kitsIncRoot) {
+            $kitIncVer = Get-ChildItem $kitsIncRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+            if ($kitIncVer) {
+                $ucrtInc = Join-Path $kitIncVer.FullName "ucrt"
+                $umInc = Join-Path $kitIncVer.FullName "um"
+                $sharedInc = Join-Path $kitIncVer.FullName "shared"
+                $env:INCLUDE = "$msvcInc;$ucrtInc;$umInc;$sharedInc"
             }
         }
         $kitsBinRoot = "C:\Program Files (x86)\Windows Kits\10\bin"

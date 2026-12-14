@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Matteo Baccan
+// https://github.com/matteobaccan/CutPilot
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1402,8 +1406,37 @@ fn handle_check(settings: &Settings) {
     println!("{table}");
 }
 
+pub fn print_startup_banner() {
+    let cut_lines = [
+        r"  ____         _   ",
+        r" / ___| _   _ | |_ ",
+        r"| |    | | | || __|",
+        r"| |___ | |_| || |_ ",
+        r" \____| \__,_| \__|",
+    ];
+    let pilot_lines = [
+        r" ____   _  _         _   ",
+        r"|  _ \ (_)| |  ___  | |_ ",
+        r"| |_) || || | / _ \ | __|",
+        r"|  __/ | || || (_) || |_ ",
+        r"|_|    |_||_| \___/  \__|",
+    ];
+    for (c, p) in cut_lines.iter().zip(pilot_lines.iter()) {
+        println!("{} {}", c.white().bold(), p.bright_cyan().bold());
+    }
+    println!(
+        "  {} {} — {} ({}) | {}\n",
+        "CutPilot".white().bold(),
+        format!("v{}", env!("CARGO_PKG_VERSION")).bright_cyan().bold(),
+        "Editor Video AI Locale".dimmed(),
+        "MIT".dimmed(),
+        "https://github.com/matteobaccan/CutPilot".dimmed()
+    );
+}
+
 pub fn run_cli() -> Result<()> {
     let cli = Cli::parse();
+    print_startup_banner();
     let settings = Settings::from_env();
 
     match cli.command {

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Matteo Baccan
+// https://github.com/matteobaccan/CutPilot
+
 pub mod local;
 pub mod resolver;
 pub mod stock;

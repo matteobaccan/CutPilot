@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Matteo Baccan
+// https://github.com/matteobaccan/CutPilot
+
 pub mod broll;
 pub mod cli;
 pub mod composer;

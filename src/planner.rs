@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Matteo Baccan
+// https://github.com/matteobaccan/CutPilot
+
 use std::process::Command;
 use std::time::Duration;
 
