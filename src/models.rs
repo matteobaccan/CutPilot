@@ -241,6 +241,14 @@ pub enum SlideStyle {
     Rsvp,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HookClip {
+    pub start: f64,
+    pub end: f64,
+    #[serde(default)]
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EditPlan {
     pub input_video: PathBuf,
@@ -266,6 +274,12 @@ pub struct EditPlan {
     pub bgm_volume_db: Option<f64>,
     #[serde(default)]
     pub topic_tags: Vec<String>,
+    #[serde(default)]
+    pub intro_path: Option<PathBuf>,
+    #[serde(default)]
+    pub outro_path: Option<PathBuf>,
+    #[serde(default)]
+    pub hook: Option<HookClip>,
 }
 
 impl EditPlan {

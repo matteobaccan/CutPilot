@@ -7,8 +7,10 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use tempfile::{Builder, NamedTempFile};
 
-use crate::media::ensure_ffmpeg;
-use crate::models::{BrollSource, EditorialRole, ResolvedBroll, SlideStyle, Transcript, VideoInfo};
+use crate::media::{compute_packaging_gain_db, ensure_ffmpeg, probe_audio_volume, probe_video};
+use crate::models::{
+    BrollSource, EditorialRole, HookClip, ResolvedBroll, SlideStyle, Transcript, VideoInfo,
+};
 use crate::subtitles::{generate_rsvp_slides_ass, generate_slides_ass};
 
 pub struct ComposeOptions<'a> {
@@ -19,6 +21,9 @@ pub struct ComposeOptions<'a> {
     pub punch_in_scale: f64,
     pub bgm_path: Option<&'a Path>,
     pub bgm_volume_db: f64,
+    pub intro_path: Option<&'a Path>,
+    pub outro_path: Option<&'a Path>,
+    pub hook: Option<&'a HookClip>,
     pub crf: u8,
     pub preset: &'a str,
 }
@@ -33,6 +38,9 @@ impl<'a> Default for ComposeOptions<'a> {
             punch_in_scale: 1.10,
             bgm_path: None,
             bgm_volume_db: -22.0,
+            intro_path: None,
+            outro_path: None,
+            hook: None,
             crf: 20,
             preset: "medium",
         }
@@ -152,6 +160,105 @@ pub fn build_compose_filtergraph_with_options(
     resolved_broll: &[ResolvedBroll],
     slides_ass_path: Option<&Path>,
     options: &ComposeOptions<'_>,
+) -> Result<(String, String, Option<String>)> {
+    build_compose_filtergraph_with_packaging(
+        video_info,
+        resolved_broll,
+        slides_ass_path,
+        options,
+        None,
+        None,
+    )
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PackagingAudioGains {
+    pub main_gain_db: Option<f64>,
+    pub intro_gain_db: Option<f64>,
+    pub outro_gain_db: Option<f64>,
+}
+
+fn gain_and_limiter_prefix(gain_db: Option<f64>) -> String {
+    match gain_db {
+        Some(g) if g.abs() >= 0.3 => {
+            format!("volume={g:.2}dB,alimiter=limit=0.92:level=false:attack=5:release=50,")
+        }
+        _ => String::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_normalized_packaging_clip(
+    lines: &mut Vec<String>,
+    input_idx: usize,
+    info: &VideoInfo,
+    w: u32,
+    h: u32,
+    fps_str: &str,
+    any_audio: bool,
+    gain_db: Option<f64>,
+    tag: &str,
+) -> (String, Option<String>) {
+    let v_label = format!("pkg_v_{tag}");
+    lines.push(format!(
+        "[{input_idx}:v]fps={fps_str},scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,\
+         pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p,setpts=PTS-STARTPTS[{v_label}]"
+    ));
+
+    let a_label = if any_audio {
+        let al = format!("pkg_a_{tag}");
+        if info.has_audio {
+            let vol_prefix = gain_and_limiter_prefix(gain_db);
+            let fade_suffix = if info.duration >= 0.5 {
+                let fade_out = (info.duration - 0.06).max(0.0);
+                format!(",afade=t=in:st=0:d=0.05,afade=t=out:st={fade_out:.3}:d=0.06")
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "[{input_idx}:a]{vol_prefix}aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS{fade_suffix}[{al}]"
+            ));
+        } else {
+            let dur = info.duration.max(0.1);
+            lines.push(format!(
+                "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{dur:.3},asetpts=PTS-STARTPTS[{al}]"
+            ));
+        }
+        Some(al)
+    } else {
+        None
+    };
+
+    (v_label, a_label)
+}
+
+pub fn build_compose_filtergraph_with_packaging(
+    video_info: &VideoInfo,
+    resolved_broll: &[ResolvedBroll],
+    slides_ass_path: Option<&Path>,
+    options: &ComposeOptions<'_>,
+    intro_info: Option<&VideoInfo>,
+    outro_info: Option<&VideoInfo>,
+) -> Result<(String, String, Option<String>)> {
+    build_compose_filtergraph_with_packaging_and_gains(
+        video_info,
+        resolved_broll,
+        slides_ass_path,
+        options,
+        intro_info,
+        outro_info,
+        &PackagingAudioGains::default(),
+    )
+}
+
+pub fn build_compose_filtergraph_with_packaging_and_gains(
+    video_info: &VideoInfo,
+    resolved_broll: &[ResolvedBroll],
+    slides_ass_path: Option<&Path>,
+    options: &ComposeOptions<'_>,
+    intro_info: Option<&VideoInfo>,
+    outro_info: Option<&VideoInfo>,
+    gains: &PackagingAudioGains,
 ) -> Result<(String, String, Option<String>)> {
     let fps_str = format_fps_str(video_info.fps);
     let w = video_info.width;
@@ -339,7 +446,7 @@ pub fn build_compose_filtergraph_with_options(
         }
     }
 
-    let audio_label = if options.bgm_path.is_some() {
+    let mut audio_label = if options.bgm_path.is_some() {
         let bgm_idx = 1 + video_brolls.len();
         let dur = video_info.duration.max(0.1);
         let bgm_db = options.bgm_volume_db;
@@ -382,6 +489,135 @@ pub fn build_compose_filtergraph_with_options(
         None
     };
 
+    let has_packaging = options.hook.is_some() || intro_info.is_some() || outro_info.is_some();
+    if has_packaging {
+        let mut next_input_idx = 1 + video_brolls.len() + usize::from(options.bgm_path.is_some());
+        let hook_idx = options.hook.map(|_| {
+            let idx = next_input_idx;
+            next_input_idx += 1;
+            idx
+        });
+        let intro_idx = intro_info.map(|_| {
+            let idx = next_input_idx;
+            next_input_idx += 1;
+            idx
+        });
+        let outro_idx = outro_info.map(|_| next_input_idx);
+
+        let intro_has_audio = intro_info.map(|i| i.has_audio).unwrap_or(false);
+        let outro_has_audio = outro_info.map(|i| i.has_audio).unwrap_or(false);
+        let any_audio =
+            video_info.has_audio || options.bgm_path.is_some() || intro_has_audio || outro_has_audio;
+
+        let mut segs: Vec<(String, Option<String>)> = Vec::new();
+
+        if let (Some(hook_clip), Some(h_idx)) = (options.hook, hook_idx) {
+            let hook_dur = (hook_clip.end - hook_clip.start).max(0.1);
+            lines.push(format!(
+                "[{h_idx}:v]fps={fps_str},scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,\
+                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p,\
+                 trim=0:{hook_dur:.3},setpts=PTS-STARTPTS[pkg_v_hook]"
+            ));
+            let hook_a = if any_audio {
+                if video_info.has_audio {
+                    let fade_out = (hook_dur - 0.06).max(0.0);
+                    let vol_prefix = gain_and_limiter_prefix(gains.main_gain_db);
+                    lines.push(format!(
+                        "[{h_idx}:a]{vol_prefix}aformat=sample_rates=48000:channel_layouts=stereo,\
+                         atrim=0:{hook_dur:.3},asetpts=PTS-STARTPTS,\
+                         afade=t=in:st=0:d=0.05,afade=t=out:st={fade_out:.3}:d=0.06[pkg_a_hook]"
+                    ));
+                } else {
+                    lines.push(format!(
+                        "anullsrc=channel_layout=stereo:sample_rate=48000,\
+                         atrim=0:{hook_dur:.3},asetpts=PTS-STARTPTS[pkg_a_hook]"
+                    ));
+                }
+                Some("pkg_a_hook".to_string())
+            } else {
+                None
+            };
+            segs.push(("pkg_v_hook".to_string(), hook_a));
+        }
+
+        if let (Some(i_info), Some(i_idx)) = (intro_info, intro_idx) {
+            segs.push(push_normalized_packaging_clip(
+                &mut lines,
+                i_idx,
+                i_info,
+                w,
+                h,
+                &fps_str,
+                any_audio,
+                gains.intro_gain_db,
+                "intro",
+            ));
+        }
+
+        // Main assembled stream
+        lines.push(format!(
+            "[{current_label}]setsar=1,format=yuv420p,setpts=PTS-STARTPTS[pkg_v_main]"
+        ));
+        let main_a = if any_audio {
+            let main_vol_prefix = if video_info.has_audio {
+                gain_and_limiter_prefix(gains.main_gain_db)
+            } else {
+                String::new()
+            };
+            if let Some(ref existing_a) = audio_label {
+                lines.push(format!(
+                    "[{existing_a}]{main_vol_prefix}aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[pkg_a_main]"
+                ));
+            } else if video_info.has_audio {
+                let main_dur = video_info.duration.max(0.1);
+                lines.push(format!(
+                    "[0:a]{main_vol_prefix}aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{main_dur:.3},asetpts=PTS-STARTPTS[pkg_a_main]"
+                ));
+            } else {
+                let main_dur = video_info.duration.max(0.1);
+                lines.push(format!(
+                    "anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{main_dur:.3},asetpts=PTS-STARTPTS[pkg_a_main]"
+                ));
+            }
+            Some("pkg_a_main".to_string())
+        } else {
+            None
+        };
+        segs.push(("pkg_v_main".to_string(), main_a));
+
+        if let (Some(o_info), Some(o_idx)) = (outro_info, outro_idx) {
+            segs.push(push_normalized_packaging_clip(
+                &mut lines,
+                o_idx,
+                o_info,
+                w,
+                h,
+                &fps_str,
+                any_audio,
+                gains.outro_gain_db,
+                "outro",
+            ));
+        }
+
+        let seg_count = segs.len();
+        if any_audio {
+            let inputs: String = segs
+                .into_iter()
+                .map(|(v, a)| format!("[{v}][{}]", a.expect("audio stream")))
+                .collect();
+            lines.push(format!(
+                "{inputs}concat=n={seg_count}:v=1:a=1[vfinal][afinal]"
+            ));
+            current_label = "vfinal".to_string();
+            audio_label = Some("afinal".to_string());
+        } else {
+            let inputs: String = segs.into_iter().map(|(v, _)| format!("[{v}]")).collect();
+            lines.push(format!("{inputs}concat=n={seg_count}:v=1:a=0[vfinal]"));
+            current_label = "vfinal".to_string();
+            audio_label = None;
+        }
+    }
+
     Ok((lines.join(";\n"), current_label, audio_label))
 }
 
@@ -418,11 +654,32 @@ pub fn compose_video_with_options(
             bail!("File musica di sottofondo non trovato: {}", bgm.display());
         }
     }
+    let intro_info = match options.intro_path {
+        Some(p) => {
+            if !p.exists() {
+                bail!("File video intro non trovato: {}", p.display());
+            }
+            Some(probe_video(p)?)
+        }
+        None => None,
+    };
+    let outro_info = match options.outro_path {
+        Some(p) => {
+            if !p.exists() {
+                bail!("File video outro non trovato: {}", p.display());
+            }
+            Some(probe_video(p)?)
+        }
+        None => None,
+    };
 
     if resolved_broll.is_empty()
         && options.ass_subtitle_path.is_none()
         && !options.punch_in
         && options.bgm_path.is_none()
+        && options.intro_path.is_none()
+        && options.outro_path.is_none()
+        && options.hook.is_none()
     {
         let same_path = match (fs::canonicalize(base_video), fs::canonicalize(output_path)) {
             (Ok(a), Ok(b)) => a == b,
@@ -458,11 +715,46 @@ pub fn compose_video_with_options(
         None
     };
 
-    let (filtergraph, out_label, audio_label) = build_compose_filtergraph_with_options(
+    let has_packaging = options.hook.is_some() || intro_info.is_some() || outro_info.is_some();
+    let packaging_has_external_audio = intro_info.as_ref().map(|i| i.has_audio).unwrap_or(false)
+        || outro_info.as_ref().map(|o| o.has_audio).unwrap_or(false);
+    let gains = if has_packaging && video_info.has_audio && packaging_has_external_audio {
+        let target_mean_db = -19.0;
+        let main_gain_db = probe_audio_volume(base_video)
+            .ok()
+            .flatten()
+            .map(|s| compute_packaging_gain_db(s, target_mean_db));
+        let intro_gain_db = match (options.intro_path, intro_info.as_ref()) {
+            (Some(p), Some(i)) if i.has_audio => probe_audio_volume(p)
+                .ok()
+                .flatten()
+                .map(|s| compute_packaging_gain_db(s, target_mean_db)),
+            _ => None,
+        };
+        let outro_gain_db = match (options.outro_path, outro_info.as_ref()) {
+            (Some(p), Some(o)) if o.has_audio => probe_audio_volume(p)
+                .ok()
+                .flatten()
+                .map(|s| compute_packaging_gain_db(s, target_mean_db)),
+            _ => None,
+        };
+        PackagingAudioGains {
+            main_gain_db,
+            intro_gain_db,
+            outro_gain_db,
+        }
+    } else {
+        PackagingAudioGains::default()
+    };
+
+    let (filtergraph, out_label, audio_label) = build_compose_filtergraph_with_packaging_and_gains(
         video_info,
         resolved_broll,
         slides_ass_file.as_ref().map(|f| f.path()),
         options,
+        intro_info.as_ref(),
+        outro_info.as_ref(),
+        &gains,
     )?;
 
     let mut script_file = NamedTempFile::new()?;
@@ -479,6 +771,26 @@ pub fn compose_video_with_options(
 
     if let Some(bgm) = options.bgm_path {
         cmd.args(["-stream_loop", "-1", "-i"]).arg(bgm);
+    }
+
+    if let Some(hook) = options.hook {
+        let hook_dur = (hook.end - hook.start).max(0.1);
+        cmd.args([
+            "-ss",
+            &format!("{:.3}", hook.start),
+            "-t",
+            &format!("{hook_dur:.3}"),
+            "-i",
+        ])
+        .arg(base_video);
+    }
+
+    if let Some(intro) = options.intro_path {
+        cmd.arg("-i").arg(intro);
+    }
+
+    if let Some(outro) = options.outro_path {
+        cmd.arg("-i").arg(outro);
     }
 
     cmd.arg("-/filter_complex")

@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::media::resolve_inga_bin;
-use crate::models::{BrollCue, CueKind, EditorialRole, SlideStyle, Transcript, WordTimestamp};
+use crate::models::{
+    BrollCue, CueKind, EditorialRole, HookClip, SlideStyle, Transcript, WordTimestamp,
+};
 use crate::planner::{
     align_slide_cues_after_speech, extract_json_payload, parse_editorial_role, round3,
     sync_rsvp_slides_to_transcript, PlanResult,
@@ -51,6 +53,7 @@ const QUERY_FILLER_TOKENS: &[&str] = &[
     "front", "near", "down", "into", "on", "in", "at", "of", "to", "by", "is", "are", "its",
     "very", "through", "from", "over", "under", "and", "for", "nearby", "placement", "contrast",
     "consumption", "observer", "various", "concept", "symbolizing", "animation", "effect",
+    "infrastructure", "building", "structure", "environment",
 ];
 
 const BANNED_IMPACT_WORDS: &[&str] = &[
@@ -72,6 +75,19 @@ const DANGLING_STATEMENT_ENDINGS: &[&str] = &[
 
 const BROKEN_STATEMENT_STARTS: &[&str] = &["modo", "quanto", "cui", "quale"];
 
+const BROKEN_STATEMENT_PREFIXES: &[&str] = &[
+    "in quanto ",
+    "in modo ",
+    "per cui ",
+    "che è ",
+    "che sono ",
+    "e quindi ",
+    "in un ",
+    "in una ",
+    "per poter ",
+    "dal punto ",
+];
+
 const CLOSING_GREETING_TOKENS: &[&str] = &[
     "grazie",
     "arrivederci",
@@ -92,6 +108,13 @@ const CLOSING_GREETING_TOKENS: &[&str] = &[
 pub fn is_valid_strong_answer(spoken_excerpt: &str, start: f64, video_duration: f64) -> bool {
     let trimmed = spoken_excerpt.trim();
     if trimmed.is_empty() || trimmed.ends_with('?') || trimmed.ends_with(',') {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    if BROKEN_STATEMENT_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
         return false;
     }
     if video_duration > 40.0 && start < 15.0 {
@@ -161,6 +184,14 @@ pub struct VideoShotSpec {
     pub queries: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DirectorDensity {
+    #[default]
+    Balanced,
+    Rich,
+}
+
 pub struct DirectorOptions<'a> {
     pub inga_url: Option<&'a str>,
     pub inga_bin: Option<&'a str>,
@@ -171,6 +202,7 @@ pub struct DirectorOptions<'a> {
     pub min_gap: f64,
     pub max_broll_ratio: f64,
     pub slide_style: SlideStyle,
+    pub density: DirectorDensity,
 }
 
 fn is_loopback_url(url: &str) -> bool {
@@ -432,7 +464,19 @@ pub fn partition_into_acts(lines: &[NumberedLine], video_duration: f64) -> Vec<(
 }
 
 pub fn pass1_act_schema(min_id: usize, max_id: usize) -> Value {
+    pass1_act_schema_with_density(min_id, max_id, DirectorDensity::Balanced)
+}
+
+pub fn pass1_act_schema_with_density(
+    min_id: usize,
+    max_id: usize,
+    density: DirectorDensity,
+) -> Value {
     let hi = max_id.max(min_id);
+    let (v_min, v_max, s_min, s_max, i_min, i_max) = match density {
+        DirectorDensity::Balanced => (2usize, 3usize, 0usize, 2usize, 0usize, 2usize),
+        DirectorDensity::Rich => (4usize, 5usize, 1usize, 3usize, 1usize, 3usize),
+    };
     json!({
         "type": "object",
         "properties": {
@@ -440,8 +484,8 @@ pub fn pass1_act_schema(min_id: usize, max_id: usize) -> Value {
             "tone": { "type": "string", "maxLength": 80 },
             "video_scenes": {
                 "type": "array",
-                "minItems": 2,
-                "maxItems": 3,
+                "minItems": v_min,
+                "maxItems": v_max,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -456,8 +500,8 @@ pub fn pass1_act_schema(min_id: usize, max_id: usize) -> Value {
             },
             "strong_answer": {
                 "type": "array",
-                "minItems": 0,
-                "maxItems": 2,
+                "minItems": s_min,
+                "maxItems": s_max,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -471,8 +515,8 @@ pub fn pass1_act_schema(min_id: usize, max_id: usize) -> Value {
             },
             "impact_word": {
                 "type": "array",
-                "minItems": 0,
-                "maxItems": 2,
+                "minItems": i_min,
+                "maxItems": i_max,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -526,6 +570,7 @@ fn build_act_pass1_prompt(
     total_acts: usize,
     act_lines: &[NumberedLine],
     lang: &str,
+    density: DirectorDensity,
 ) -> String {
     let min_id = act_lines.first().map(|l| l.id).unwrap_or(0);
     let max_id = act_lines.last().map(|l| l.id).unwrap_or(min_id);
@@ -551,13 +596,30 @@ fn build_act_pass1_prompt(
         .collect::<Vec<_>>()
         .join(" ");
 
+    let (v_range, s_range, i_range, spacing_hint, retention_hint) = match density {
+        DirectorDensity::Balanced => (
+            "2-3",
+            "0-2",
+            "0-2",
+            "distanzia le `video_scenes` di almeno 2 righe l'una dall'altra così tutto l'Atto ha B-roll senza vuoti",
+            "",
+        ),
+        DirectorDensity::Rich => (
+            "4-5",
+            "1-3",
+            "1-3",
+            "distribuisci i momenti su TUTTE le righe dello speaker nell'Atto così da avere circa 1 momento visivo ogni 8-10 secondi senza vuoti lunghi (> 12s)",
+            "\n         - RITMO HIGH-RETENTION: punta ad arricchire l'Atto con continuità alternando scene video, card scure di concetto e slide bianche lungo l'intero arco temporale.",
+        ),
+    };
+
     format!(
         "Sei un regista YouTube di altissima qualità. Analizza questo segmento (Atto {act_num} di {total_acts}, lingua '{lang}').\n\
          Il tuo compito NON è illustrare letteralmente i sostantivi tecnici, ma tradurre il SOTTOTESTO in emozioni, allusioni visive, contrasti e risposte forti.\n\n\
          Compila il JSON scegliendo gli ID riga ESATTI tra {min_id} e {max_id}:\n\
-         - IMPORTANTE: usa `line_id` DIVERSI tra `video_scenes`, `strong_answer` e `impact_word` (non riutilizzare mai lo stesso `line_id` tra categorie diverse, e distanzia le `video_scenes` di almeno 2 righe l'una dall'altra così tutto l'Atto ha B-roll senza vuoti).\n\
-         1) `video_scenes` (2-3 scene ben distribuite nell'Atto {scene_hints}):\n\
-            - Scegli 2-3 righe distanziate tra loro nell'Atto in cui lo speaker spiega un concetto concreto (evita brevi domande dell'intervistatore, saluti e vuoti lunghi senza B-roll).\n\
+         - IMPORTANTE: usa `line_id` DIVERSI tra `video_scenes`, `strong_answer` e `impact_word` (non riutilizzare mai lo stesso `line_id` tra categorie diverse, e {spacing_hint}).{retention_hint}\n\
+         1) `video_scenes` ({v_range} scene ben distribuite nell'Atto {scene_hints}):\n\
+            - Scegli {v_range} righe distanziate tra loro nell'Atto in cui lo speaker spiega un concetto concreto (evita brevi domande dell'intervistatore, saluti e vuoti lunghi senza B-roll).\n\
             - `visual_idea`: metafora visiva sobria, realistica e filmabile in stock video, coerente con il tono e il tema del parlato \
               (es. lavoro al banco, ingranaggi di precisione, flussi di dati o traffico, grafici/indicatori, contrasto di scala tra strumento compatto e grande infrastruttura). \
               VIETATO usare nomi di marchi, software, linguaggi o città. \
@@ -565,17 +627,21 @@ fn build_act_pass1_prompt(
               Varietà visiva: evita di ripetere lo stesso cliché (es. 'persona in una stanza deserta/vuota') in più scene.
             - `role`: varia il ruolo in base al testo: usa 'emotion' per momenti esplicativi o di atmosfera, 'allusion' per metafore visive, e 'contrast' SOLO quando lo speaker contrappone esplicitamente due opposti (es. piccolo vs grande, lento vs veloce, prototipo vs produzione), evitando di mettere sempre 'contrast'.
             - `emotion`: atmosfera emotiva reale (es. 'tensione', 'curiosità', 'precisione', 'fatica', 'chiarezza', 'slancio'), MAI ripetere 'allusion'/'emotion'/'contrast'.\n\
-         2) `strong_answer` (0-2 elementi — SLIDE BIANCA parola-per-parola {closing_hint}):\n\
+         2) `strong_answer` ({s_range} elementi — SLIDE BIANCA parola-per-parola {closing_hint}):\n\
             - Scegli singole affermazioni COMPLETE e autonome dello speaker che calcano una tesi, un confronto o un verdetto netto (es. 'Sicuramente è più efficiente PHP', 'In produzione serve una macchina più carrozzata').\n\
-            - Copia la frase o proposizione COMPLETA da `[L{{line_id}}]` (mai frammenti troncati a metà o su una virgola, mai domande con '?', mai saluti/ringraziamenti).\n\
-         3) `impact_word` (0-2 elementi — CARD SCURA di concetto chiave):\n\
+            - Copia la frase o proposizione COMPLETA da `[L{{line_id}}]` (mai frammenti troncati a metà o su una virgola, mai subordinate spezzate che iniziano con 'in quanto...', 'in modo che...', 'per cui...', mai domande con '?', mai saluti/ringraziamenti).\n\
+         3) `impact_word` ({i_range} elementi — CARD SCURA di concetto chiave):\n\
             - Nel campo `word` scrivi una **frase breve di 2-5 parole di senso compiuto** che calca il concetto chiave pronunciato in `[L{{line_id}}]` (es. 'Macchina con risorse limitate', 'Nessuna distro server', 'PHP più efficiente').\n\
             - MAI mettere una singola parola generica o isolata senza senso (come 'macchina', 'mancante', 'cosa', 'modo') e MAI saluti.\n\n\
          Righe dell'Atto {act_num}:\n{lines_text}"
     )
 }
 
-fn build_pass2_prompt(analysis: &DramaturgyAnalysis, video_beats: &[(usize, &NarrativeBeat)]) -> String {
+fn build_pass2_prompt(
+    analysis: &DramaturgyAnalysis,
+    video_beats: &[(usize, &NarrativeBeat)],
+    previous_briefs: &[String],
+) -> String {
     let items: Vec<Value> = video_beats
         .iter()
         .map(|(beat_idx, b)| {
@@ -591,9 +657,17 @@ fn build_pass2_prompt(analysis: &DramaturgyAnalysis, video_beats: &[(usize, &Nar
         })
         .collect();
     let payload = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into());
+    let prev_section = if previous_briefs.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n         Scene già progettate in precedenza (usa soggetti fotografici e ambientazioni DIVERSE): {}\n",
+            previous_briefs.join(" | ")
+        )
+    };
 
     format!(
-        "Sei un direttore della fotografia. Tema: {} | Tono: {}.\n\
+        "Sei un direttore della fotografia. Tema: {} | Tono: {}.{prev_section}\n\
          Per CIASCUNO dei {} beat video qui sotto (`beat_index` da 0 a {}), genera:\n\
          - `visual_brief`: 1 frase visiva CONCRETA in INGLESE (soggetto fisico + atmosfera) per la giuria Vision.\n\
          - `queries`: 3 query IN INGLESE per Pixabay video. Ogni query DEVE essere composta da **2 a 3 parole fotografiche concrete** che descrivono riprese reali da telecamera da documentario \
@@ -602,7 +676,7 @@ fn build_pass2_prompt(analysis: &DramaturgyAnalysis, video_beats: &[(usize, &Nar
          Regole obbligatorie:
          - Traduci termini tecnici ambigui italiani come 'macchina' in 'computer', 'server', 'hardware' o 'workstation' (MAI 'car', 'fire engine', 'coffee machine', 'vehicle').
          - Per temi informatici/server preferisci soggetti hardware o di lavoro reali ('circuit board microchip', 'server rack cables', 'developer typing laptop', 'electronics workbench', 'computer hardware cooling', 'code screen monitor'), evitando formule vaghe come 'small device' o 'compact device' che portano a smartphone generici o mini-ventilatori.
-         - VIETATO usare parole astratte/editoriali nelle query ('contrast', 'nearby', 'placement', 'consumption', 'observer', 'transformation', 'growth', 'animation', 'real time') e VIETATO chiedere grafiche 3D, icone, lucchetti, codici Matrix o timer.
+         - VIETATO usare parole astratte/editoriali nelle query ('contrast', 'nearby', 'placement', 'consumption', 'observer', 'transformation', 'growth', 'animation', 'real time') e VIETATO usare termini generici non informatici come 'infrastructure', 'building', 'structure', 'environment' (che portano a dighe, ciminiere o cantieri): se il tema è IT/server/codice resta su soggetti concreti come 'server rack cables', 'data center lights', 'computer code monitor', 'developer typing laptop', 'circuit board microchip', 'electronics workbench', 'network switch cables', e VIETATO chiedere grafiche 3D, icone, lucchetti, codici Matrix o timer.
          - Tutte le scene devono essere coerenti con lo stesso documentario cinematografico sul tema del video (evita ponti, nuvole temporali, formule vaghe come 'small machine' o 'empty room', o soggetti casuali).
          - VIETATO usare nomi di linguaggi di programmazione, software, marchi o città.\n\
          Non saltare nessun `beat_index`. Rispondi SOLO con JSON schema `shots`.\n\n\
@@ -882,6 +956,41 @@ pub fn align_complete_statement(
         }
     }
 
+    let starts_with_broken_prefix = |idx: usize| -> bool {
+        let end_probe = (idx + 3).min(all_words.len());
+        let sample = all_words[idx..end_probe]
+            .iter()
+            .map(|w| w.word.trim().to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        BROKEN_STATEMENT_PREFIXES
+            .iter()
+            .any(|prefix| sample.starts_with(prefix))
+    };
+
+    if starts_with_broken_prefix(s_idx) {
+        for _ in 0..6 {
+            if s_idx == 0 {
+                break;
+            }
+            let prev_raw = all_words[s_idx - 1].word.trim();
+            if prev_raw.ends_with('.') || prev_raw.ends_with('!') || prev_raw.ends_with('?') {
+                break;
+            }
+            let gap = all_words[s_idx].start - all_words[s_idx - 1].end;
+            if gap > 0.55 {
+                break;
+            }
+            if all_words[last_match_j].end - all_words[s_idx - 1].start > max_duration {
+                break;
+            }
+            s_idx -= 1;
+            if !starts_with_broken_prefix(s_idx) {
+                break;
+            }
+        }
+    }
+
     let start_t = all_words[s_idx].start;
     let mut sentence_end: Option<usize> = None;
     let mut pause_end: Option<usize> = None;
@@ -936,6 +1045,7 @@ pub fn align_complete_statement(
     })?;
 
     if BROKEN_STATEMENT_STARTS.contains(&word_norms[s_idx].as_str())
+        || starts_with_broken_prefix(s_idx)
         || DANGLING_STATEMENT_ENDINGS.contains(&word_norms[end_j].as_str())
     {
         return None;
@@ -1053,9 +1163,18 @@ pub fn clean_impact_word(raw_word: &str, spoken_excerpt: &str) -> Option<String>
 }
 
 pub fn curate_dramaturgy_beats(
+    beats: Vec<NarrativeBeat>,
+    video_duration: f64,
+    min_gap: f64,
+) -> Vec<NarrativeBeat> {
+    curate_dramaturgy_beats_with_density(beats, video_duration, min_gap, DirectorDensity::Balanced)
+}
+
+pub fn curate_dramaturgy_beats_with_density(
     mut beats: Vec<NarrativeBeat>,
     video_duration: f64,
     min_gap: f64,
+    density: DirectorDensity,
 ) -> Vec<NarrativeBeat> {
     if beats.is_empty() || video_duration <= 0.0 {
         return Vec::new();
@@ -1105,8 +1224,16 @@ pub fn curate_dramaturgy_beats(
 
     let act1_cutoff = video_duration * 0.30;
 
-    let max_strong = ((video_duration / 55.0).round() as usize).clamp(2, 5);
-    let max_impact = ((video_duration / 65.0).round() as usize).clamp(2, 4);
+    let (max_strong, max_impact) = match density {
+        DirectorDensity::Balanced => (
+            ((video_duration / 55.0).round() as usize).clamp(2, 5),
+            ((video_duration / 65.0).round() as usize).clamp(2, 4),
+        ),
+        DirectorDensity::Rich => (
+            ((video_duration / 30.0).round() as usize).clamp(4, 8),
+            ((video_duration / 32.0).round() as usize).clamp(4, 8),
+        ),
+    };
 
     let strong_indices: Vec<usize> = prelim
         .iter()
@@ -1214,6 +1341,78 @@ fn sanitize_director_queries(cues: &mut [BrollCue]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn find_video_window_in_line(
+    cand: &NumberedLine,
+    slide_spans: &[(f64, f64)],
+    v_spans: &[(f64, f64)],
+    min_dur: f64,
+    max_dur: f64,
+    min_gap: f64,
+    min_v_spacing: f64,
+    video_duration: f64,
+) -> Option<(f64, f64)> {
+    let fits = |ws: f64, we: f64| -> bool {
+        let dur = we - ws;
+        if dur < min_dur - 1e-3 || we > video_duration + 1e-3 {
+            return false;
+        }
+        let collides_slide = slide_spans
+            .iter()
+            .any(|&(ss, se)| ws < se + min_gap && we + min_gap > ss);
+        if collides_slide {
+            return false;
+        }
+        v_spans.iter().all(|&(vs, ve)| {
+            (ws - vs).abs() >= min_v_spacing && (ws >= ve + min_gap || we + min_gap <= vs)
+        })
+    };
+
+    let default_end = round3(
+        (cand.start + max_dur)
+            .min(cand.end.max(cand.start + min_dur))
+            .min(video_duration),
+    );
+    if fits(cand.start, default_end) {
+        return Some((round3(cand.start), default_end));
+    }
+
+    if (cand.end - cand.start) < 5.5 {
+        return None;
+    }
+
+    let mut sub_starts: Vec<f64> = vec![cand.start];
+    for &(ss, se) in slide_spans {
+        if ss < cand.end && se > cand.start {
+            sub_starts.push(se + min_gap);
+        }
+    }
+    for &(vs, ve) in v_spans {
+        if vs < cand.end && ve > cand.start {
+            sub_starts.push(ve + min_v_spacing.max(min_gap));
+        }
+    }
+    sub_starts.push(cand.start + 4.2);
+
+    for ws in sub_starts {
+        let ws = round3(ws.max(cand.start));
+        if ws >= cand.end {
+            continue;
+        }
+        let mut we = round3((ws + max_dur).min(cand.end).min(video_duration));
+        for &(ss, se) in slide_spans {
+            if ss > ws && ss < we + min_gap && se > ws {
+                we = we.min(round3(ss - min_gap));
+            }
+        }
+        if fits(ws, we) {
+            return Some((ws, we));
+        }
+    }
+
+    None
+}
+
 pub fn analyze_dramaturgy(
     transcript: &Transcript,
     video_duration: f64,
@@ -1238,13 +1437,27 @@ pub fn analyze_dramaturgy(
     let mut themes = Vec::new();
     let mut tones = Vec::new();
     let mut raw_beats = Vec::new();
+    let pass1_max_tokens = if options.density == DirectorDensity::Rich {
+        2048
+    } else {
+        1536
+    };
+    let impact_dur = if options.density == DirectorDensity::Rich {
+        1.9
+    } else {
+        2.1
+    };
+    let (primary_v_spacing, fallback_v_spacing) = match options.density {
+        DirectorDensity::Rich => (5.0, 3.8),
+        DirectorDensity::Balanced => (8.0, 6.0),
+    };
 
     for (act_idx, &(lo, hi)) in act_ranges.iter().enumerate() {
         let act_lines = &all_lines[lo..=hi];
         let min_id = act_lines.first().map(|l| l.id).unwrap_or(0);
         let max_id = act_lines.last().map(|l| l.id).unwrap_or(min_id);
-        let schema = pass1_act_schema(min_id, max_id);
-        let prompt = build_act_pass1_prompt(act_idx + 1, total_acts, act_lines, lang);
+        let schema = pass1_act_schema_with_density(min_id, max_id, options.density);
+        let prompt = build_act_pass1_prompt(act_idx + 1, total_acts, act_lines, lang, options.density);
         println!(
             "    [Atto {}/{}] Analisi righe L{}..L{} ({:.1}s-{:.1}s)...",
             act_idx + 1,
@@ -1256,7 +1469,7 @@ pub fn analyze_dramaturgy(
         );
         let _ = std::io::stdout().flush();
 
-        let val = call_director_llm(&prompt, &schema, options, options.think_budget, 0.45, 1536)?;
+        let val = call_director_llm(&prompt, &schema, options, options.think_budget, 0.45, pass1_max_tokens)?;
         if let Some(t) = val.get("theme").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
             if !themes.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
                 themes.push(t.to_string());
@@ -1345,7 +1558,6 @@ pub fn analyze_dramaturgy(
                 if clean_word.split_whitespace().count() < 2 {
                     continue;
                 }
-                let impact_dur = 2.1;
                 let (s, e, matched_excerpt) =
                     align_text_to_words(transcript, &clean_word, line.start, 2.4)
                         .map(|(ws, _, mw)| {
@@ -1383,35 +1595,36 @@ pub fn analyze_dramaturgy(
             }
         }
 
-        let mut used_video_starts: Vec<f64> = Vec::new();
-        let line_is_available = |cand: &NumberedLine,
-                                 occupied: &HashSet<usize>,
-                                 slide_spans: &[(f64, f64)],
-                                 v_starts: &[f64],
-                                 min_v_spacing: f64|
-         -> bool {
-            if occupied.contains(&cand.id) || cand.text.trim().ends_with('?') {
-                return false;
+        let mut used_video_spans: Vec<(f64, f64)> = Vec::new();
+        let try_line_window = |cand: &NumberedLine,
+                               occupied: &HashSet<usize>,
+                               slide_spans: &[(f64, f64)],
+                               v_spans: &[(f64, f64)],
+                               min_v_spacing: f64|
+         -> Option<(f64, f64)> {
+            if cand.text.trim().ends_with('?') {
+                return None;
             }
             if (act_idx == 0 && cand.id == min_id)
                 || (act_idx + 1 == total_acts && cand.id == max_id)
             {
-                return false;
+                return None;
             }
-            let cand_end = round3(
-                (cand.start + options.max_duration)
-                    .min(cand.end.max(cand.start + options.min_duration))
-                    .min(video_duration),
-            );
-            let collides_slide = slide_spans
-                .iter()
-                .any(|&(ss, se)| cand.start < se + options.min_gap && cand_end + options.min_gap > ss);
-            if collides_slide {
-                return false;
+            let allow_subwindow_on_occupied =
+                options.density == DirectorDensity::Rich && (cand.end - cand.start) >= 5.5;
+            if occupied.contains(&cand.id) && !allow_subwindow_on_occupied {
+                return None;
             }
-            v_starts
-                .iter()
-                .all(|&vs| (cand.start - vs).abs() >= min_v_spacing)
+            find_video_window_in_line(
+                cand,
+                slide_spans,
+                v_spans,
+                options.min_duration,
+                options.max_duration,
+                options.min_gap,
+                min_v_spacing,
+                video_duration,
+            )
         };
 
         if let Some(arr) = val.get("video_scenes").and_then(|v| v.as_array()) {
@@ -1434,44 +1647,37 @@ pub fn analyze_dramaturgy(
                     continue;
                 }
 
-                let chosen_line = if line_is_available(
+                let chosen = if let Some((vs, ve)) = try_line_window(
                     line,
                     &occupied_line_ids,
                     &act_slide_spans,
-                    &used_video_starts,
-                    8.0,
+                    &used_video_spans,
+                    primary_v_spacing,
                 ) {
-                    line
+                    Some((line, vs, ve))
                 } else {
-                    let mut candidates: Vec<&NumberedLine> = act_lines
-                        .iter()
-                        .filter(|cand| {
-                            line_is_available(
-                                cand,
-                                &occupied_line_ids,
-                                &act_slide_spans,
-                                &used_video_starts,
-                                6.0,
-                            )
-                        })
-                        .collect();
+                    let mut candidates: Vec<&NumberedLine> = act_lines.iter().collect();
                     candidates.sort_by_key(|cand| (cand.id as isize - line.id as isize).abs());
-                    match candidates.into_iter().next() {
-                        Some(alt) => alt,
-                        None => continue,
-                    }
+                    candidates.into_iter().find_map(|cand| {
+                        try_line_window(
+                            cand,
+                            &occupied_line_ids,
+                            &act_slide_spans,
+                            &used_video_spans,
+                            fallback_v_spacing,
+                        )
+                        .map(|(vs, ve)| (cand, vs, ve))
+                    })
                 };
 
-                let v_end = round3(
-                    (chosen_line.start + options.max_duration)
-                        .min(chosen_line.end.max(chosen_line.start + options.min_duration))
-                        .min(video_duration),
-                );
+                let Some((chosen_line, v_start, v_end)) = chosen else {
+                    continue;
+                };
                 occupied_line_ids.insert(chosen_line.id);
-                used_video_starts.push(chosen_line.start);
+                used_video_spans.push((v_start, v_end));
 
                 raw_beats.push(NarrativeBeat {
-                    start: chosen_line.start,
+                    start: v_start,
                     end: v_end,
                     spoken_excerpt: chosen_line.text.clone(),
                     role,
@@ -1488,7 +1694,12 @@ pub fn analyze_dramaturgy(
     }
 
     let raw_count = raw_beats.len();
-    let beats = curate_dramaturgy_beats(raw_beats, video_duration, options.min_gap);
+    let beats = curate_dramaturgy_beats_with_density(
+        raw_beats,
+        video_duration,
+        options.min_gap,
+        options.density,
+    );
     println!("    Beat grezzi: {raw_count} -> beat curati: {}", beats.len());
     if beats.is_empty() {
         bail!("Il Regista (Pass 1) non ha prodotto beat narrativi validi.");
@@ -1509,47 +1720,64 @@ pub fn design_video_shots(
     if video_beats.is_empty() {
         return Ok(Vec::new());
     }
-    let schema = pass2_video_shots_schema(video_beats.len());
-    let prompt = build_pass2_prompt(analysis, video_beats);
-    let val = call_director_llm(prompt.as_str(), &schema, options, 0, 0.35, 1536)?;
-    let arr = val
-        .get("shots")
-        .and_then(|s| s.as_array())
-        .context("Il Regista (Pass 2) non contiene una lista 'shots'.")?;
 
     let mut out = Vec::new();
-    for item in arr {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(idx_u64) = obj.get("beat_index").and_then(|v| v.as_u64()) else {
-            continue;
-        };
-        let beat_index = idx_u64 as usize;
-        let visual_brief = obj
-            .get("visual_brief")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let queries = obj
-            .get("queries")
-            .and_then(|v| v.as_array())
-            .map(|q_arr| {
-                q_arr
-                    .iter()
-                    .filter_map(|q| q.as_str())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        out.push(VideoShotSpec {
-            beat_index,
-            visual_brief,
-            queries,
-        });
+    let mut previous_briefs: Vec<String> = Vec::new();
+
+    for chunk in video_beats.chunks(6) {
+        let local_beats: Vec<(usize, &NarrativeBeat)> = chunk
+            .iter()
+            .enumerate()
+            .map(|(local_idx, (_, beat))| (local_idx, *beat))
+            .collect();
+        let schema = pass2_video_shots_schema(local_beats.len());
+        let prompt = build_pass2_prompt(analysis, &local_beats, &previous_briefs);
+        let val = call_director_llm(prompt.as_str(), &schema, options, 0, 0.35, 1536)?;
+        let arr = val
+            .get("shots")
+            .and_then(|s| s.as_array())
+            .context("Il Regista (Pass 2) non contiene una lista 'shots'.")?;
+
+        for item in arr {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(idx_u64) = obj.get("beat_index").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let local_idx = idx_u64 as usize;
+            let Some(&(global_beat_index, _)) = chunk.get(local_idx) else {
+                continue;
+            };
+            let visual_brief = obj
+                .get("visual_brief")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let queries = obj
+                .get("queries")
+                .and_then(|v| v.as_array())
+                .map(|q_arr| {
+                    q_arr
+                        .iter()
+                        .filter_map(|q| q.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if !visual_brief.is_empty() {
+                previous_briefs.push(visual_brief.clone());
+            }
+            out.push(VideoShotSpec {
+                beat_index: global_beat_index,
+                visual_brief,
+                queries,
+            });
+        }
     }
+
     Ok(out)
 }
 
@@ -1765,4 +1993,286 @@ pub fn direct_edit_plan(
         cues: filtered,
         topic_tags: crate::planner::infer_topic_tags(transcript, &[]),
     })
+}
+
+const SUBORDINATE_HOOK_STARTS: &[&str] = &[
+    "in quanto",
+    "in modo",
+    "perché",
+    "quindi",
+    "in un ",
+    "in una ",
+    "per poter ",
+    "dal punto ",
+    "che ",
+    "e ",
+    "o ",
+    "ma ",
+];
+
+const HOOK_ASSERTION_HINTS: &[&str] = &[
+    "sicuramente",
+    "problema",
+    "meglio",
+    "efficiente",
+    "produzione",
+    "limiti",
+    "funziona",
+    "importante",
+    "segreto",
+    "verità",
+    "mai",
+    "sempre",
+    "definitely",
+    "best",
+    "problem",
+    "important",
+    "never",
+    "always",
+];
+
+fn parse_time_token(raw: &str) -> Result<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Timestamp vuoto in --hook-range");
+    }
+    if !trimmed.contains(':') {
+        let secs: f64 = trimmed
+            .parse()
+            .with_context(|| format!("Timestamp non valido in --hook-range: '{trimmed}'"))?;
+        if !secs.is_finite() {
+            bail!("Timestamp non finito in --hook-range: '{trimmed}'");
+        }
+        return Ok(secs);
+    }
+
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    match parts.len() {
+        2 => {
+            let mins: f64 = parts[0].trim().parse()?;
+            let secs: f64 = parts[1].trim().parse()?;
+            Ok(mins * 60.0 + secs)
+        }
+        3 => {
+            let hours: f64 = parts[0].trim().parse()?;
+            let mins: f64 = parts[1].trim().parse()?;
+            let secs: f64 = parts[2].trim().parse()?;
+            Ok(hours * 3600.0 + mins * 60.0 + secs)
+        }
+        _ => bail!("Formato timestamp non valido in --hook-range: '{trimmed}'"),
+    }
+}
+
+fn collect_transcript_excerpt(transcript: &Transcript, start: f64, end: f64) -> String {
+    let mut words: Vec<(f64, &str)> = transcript
+        .segments
+        .iter()
+        .flat_map(|seg| seg.words.iter())
+        .filter(|w| {
+            let mid = (w.start + w.end) * 0.5;
+            mid >= start - 0.1 && mid <= end + 0.1
+        })
+        .map(|w| (w.start, w.word.trim()))
+        .filter(|(_, t)| !t.is_empty())
+        .collect();
+    words.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if !words.is_empty() {
+        return words
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+
+    transcript
+        .segments
+        .iter()
+        .filter(|seg| seg.end > start + 0.05 && seg.start < end - 0.05)
+        .map(|seg| seg.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parses a manual hook range like "71.8-75.3", "71.8..75.3", or "1:11.8-1:15.3".
+pub fn parse_hook_range(
+    raw: &str,
+    video_duration: f64,
+    transcript: Option<&Transcript>,
+) -> Result<HookClip> {
+    let trimmed = raw.trim();
+    let (s_raw, e_raw) = trimmed
+        .split_once("..")
+        .or_else(|| trimmed.split_once('-'))
+        .context("Formato --hook-range non valido: usa 'inizio-fine' (es. '71.8-75.3' o '1:11.8-1:15.3').")?;
+
+    let start = round3(parse_time_token(s_raw)?);
+    let end_raw = parse_time_token(e_raw)?;
+    if start < 0.0 || end_raw <= start {
+        bail!(
+            "Intervallo --hook-range non valido ({:.2}s - {:.2}s).",
+            start,
+            end_raw
+        );
+    }
+    if end_raw > video_duration + 0.05 {
+        bail!(
+            "Fine --hook-range ({:.2}s) supera la durata del video ({:.2}s).",
+            end_raw,
+            video_duration
+        );
+    }
+    let end = round3(end_raw.min(video_duration));
+    if (end - start) < 0.5 {
+        bail!("L'intervallo --hook-range deve durare almeno 0.5s.");
+    }
+
+    let text = transcript
+        .map(|tr| collect_transcript_excerpt(tr, start, end))
+        .unwrap_or_default();
+
+    Ok(HookClip { start, end, text })
+}
+
+fn score_hook_candidate(text: &str, start: f64, end: f64, min_dur: f64, max_dur: f64) -> i64 {
+    let dur = (end - start).max(0.1);
+    let ideal_dur = 3.2f64;
+    let mut score: i64 = 1000;
+
+    if dur >= min_dur && dur <= max_dur {
+        score += 400;
+    } else if dur > max_dur {
+        score -= ((dur - max_dur) * 220.0).round() as i64;
+    } else {
+        score -= ((min_dur - dur) * 250.0).round() as i64;
+    }
+    score -= ((dur - ideal_dur).abs() * 60.0).round() as i64;
+
+    let lower = text.trim().to_ascii_lowercase();
+    if SUBORDINATE_HOOK_STARTS
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        score -= 320;
+    }
+    let hints = HOOK_ASSERTION_HINTS
+        .iter()
+        .filter(|h| lower.contains(**h))
+        .count() as i64;
+    score += hints * 140;
+
+    let trimmed = text.trim();
+    if trimmed.ends_with('.') || trimmed.ends_with('!') {
+        score += 120;
+    }
+    score
+}
+
+fn apply_hook_audio_breath(
+    start: f64,
+    end: f64,
+    text: String,
+    video_duration: f64,
+) -> HookClip {
+    let padded_start = round3((start - 0.08).max(0.0));
+    let padded_end = round3((end + 0.10).min(video_duration));
+    HookClip {
+        start: padded_start,
+        end: padded_end,
+        text,
+    }
+}
+
+/// Automatically selects a clean, impactful 2-4.5s cold-open clip from the body of the video.
+pub fn select_best_hook_clip(
+    transcript: &Transcript,
+    cues: &[BrollCue],
+    video_duration: f64,
+    min_dur: f64,
+    max_dur: f64,
+) -> Option<HookClip> {
+    if video_duration < min_dur.max(1.0) {
+        return None;
+    }
+    let body_start = if video_duration > 60.0 {
+        20.0
+    } else {
+        video_duration * 0.15
+    };
+    let body_end = (video_duration - 5.0).max(body_start + min_dur);
+
+    // Priority 1: StrongAnswer cues from the director plan.
+    let mut best_strong: Option<(i64, f64, f64, String)> = None;
+    for cue in cues {
+        if cue.role != EditorialRole::StrongAnswer {
+            continue;
+        }
+        let raw_text = cue.resolved_slide_text();
+        if cue.start < body_start
+            || cue.end > body_end + 4.0
+            || !is_valid_strong_answer(&raw_text, cue.start, video_duration)
+        {
+            continue;
+        }
+
+        let (cand_s, cand_e, cand_txt) = if (cue.end - cue.start) > max_dur {
+            if let Some((as_s, as_e, as_txt)) =
+                align_complete_statement(transcript, &raw_text, cue.start, max_dur)
+            {
+                if (as_e - as_s) >= min_dur {
+                    (as_s, as_e, as_txt)
+                } else {
+                    (cue.start, cue.end, raw_text)
+                }
+            } else {
+                (cue.start, cue.end, raw_text)
+            }
+        } else {
+            (cue.start, cue.end, raw_text)
+        };
+
+        let dur = cand_e - cand_s;
+        if dur < min_dur || dur > max_dur + 1.0 {
+            continue;
+        }
+        let sc = score_hook_candidate(&cand_txt, cand_s, cand_e, min_dur, max_dur);
+        if best_strong.as_ref().map(|b| sc > b.0).unwrap_or(true) {
+            best_strong = Some((sc, cand_s, cand_e, cand_txt));
+        }
+    }
+
+    if let Some((_, s, e, txt)) = best_strong {
+        return Some(apply_hook_audio_breath(s, e, txt, video_duration));
+    }
+
+    // Priority 2: Fallback on clean spoken segments in transcript body.
+    let mut best_seg: Option<(i64, f64, f64, String)> = None;
+    for seg in &transcript.segments {
+        let text = seg.text.trim();
+        if seg.start < body_start || seg.end > body_end {
+            continue;
+        }
+        if text.split_whitespace().count() < 4 || !is_valid_strong_answer(text, seg.start, video_duration) {
+            continue;
+        }
+
+        let seg_dur = seg.end - seg.start;
+        let candidate = if seg_dur >= min_dur && seg_dur <= max_dur {
+            Some((seg.start, seg.end, text.to_string()))
+        } else if seg_dur > max_dur {
+            align_complete_statement(transcript, text, seg.start, max_dur)
+                .filter(|(s, e, _)| (*e - *s) >= min_dur)
+        } else {
+            None
+        };
+
+        if let Some((cs, ce, ctxt)) = candidate {
+            let sc = score_hook_candidate(&ctxt, cs, ce, min_dur, max_dur);
+            if best_seg.as_ref().map(|b| sc > b.0).unwrap_or(true) {
+                best_seg = Some((sc, cs, ce, ctxt));
+            }
+        }
+    }
+
+    best_seg.map(|(_, s, e, txt)| apply_hook_audio_breath(s, e, txt, video_duration))
 }

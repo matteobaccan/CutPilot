@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
+use regex::Regex;
 use serde_json::Value;
 
 use crate::models::VideoInfo;
@@ -252,4 +253,48 @@ pub fn extract_audio_wav(video_path: &Path, output_wav: &Path) -> Result<PathBuf
     }
 
     Ok(output_wav.to_path_buf())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioVolumeStats {
+    pub mean_db: f64,
+    pub max_db: f64,
+}
+
+/// Computes a bounded dB gain to bring a clip's mean volume near `target_mean_db` without excessive peak limiting.
+pub fn compute_packaging_gain_db(stats: AudioVolumeStats, target_mean_db: f64) -> f64 {
+    let raw_gain = target_mean_db - stats.mean_db;
+    let headroom_cap = (-1.5 - stats.max_db).max(0.0) + 4.0;
+    (raw_gain.min(headroom_cap).clamp(-12.0, 12.0) * 100.0).round() / 100.0
+}
+
+pub fn parse_volumedetect_output(stderr: &str) -> Option<AudioVolumeStats> {
+    let mean_re = Regex::new(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB").ok()?;
+    let max_re = Regex::new(r"max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB").ok()?;
+    let mean_db = mean_re
+        .captures(stderr)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<f64>().ok())?;
+    let max_db = max_re
+        .captures(stderr)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<f64>().ok())?;
+    Some(AudioVolumeStats { mean_db, max_db })
+}
+
+pub fn probe_audio_volume(video_path: &Path) -> Result<Option<AudioVolumeStats>> {
+    let (ffmpeg_bin, _) = ensure_ffmpeg()?;
+    if !video_path.exists() {
+        bail!("File video non trovato: {}", video_path.display());
+    }
+
+    let output = Command::new(&ffmpeg_bin)
+        .args(["-hide_banner", "-i"])
+        .arg(video_path)
+        .args(["-af", "volumedetect", "-f", "null", "-"])
+        .output()
+        .with_context(|| format!("Impossibile avviare volumedetect su {}", video_path.display()))?;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Ok(parse_volumedetect_output(&stderr))
 }

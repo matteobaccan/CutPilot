@@ -329,6 +329,9 @@ pub fn generate_rsvp_slides_ass(
         ((height as f64 * 0.105).round() as u32).max(26)
     };
     let margin_lr = ((width as f64 * 0.06).round() as u32).max(20);
+    let bar_w = ((width as f64 * 0.16).round() as u32).clamp(80, 220);
+    let bar_h = ((height as f64 * 0.011).round() as u32).max(4);
+    let bar_x = width.saturating_sub(bar_w) / 2;
 
     let mut content = format!(
         "[Script Info]\n\
@@ -344,7 +347,9 @@ pub fn generate_rsvp_slides_ass(
          Style: RsvpWord,Arial,{font_size},&H00111111,&H00111111,&H00FFFFFF,&H00FFFFFF,\
          -1,0,0,0,100,100,0,0,1,0,0,5,{margin_lr},{margin_lr},0,1\n\
          Style: ImpactWord,Arial,{impact_font_size},&H00FFFFFF,&H00FFFFFF,&H00181A1F,&H00181A1F,\
-         -1,0,0,0,100,100,1,0,1,0,0,5,{margin_lr},{margin_lr},0,1\n\n\
+         -1,0,0,0,100,100,1,0,1,0,0,5,{margin_lr},{margin_lr},0,1\n\
+         Style: ImpactAccent,Arial,{impact_font_size},&H00F8BD38,&H00F8BD38,&H00000000,&H00000000,\
+         0,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1\n\n\
          [Events]\n\
          Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     );
@@ -364,21 +369,29 @@ pub fn generate_rsvp_slides_ass(
                 .trim_matches(|c: char| matches!(c, '"' | '\'' | '«' | '»' | '“' | '”'))
                 .to_string();
             if !impact_text.is_empty() {
-                if impact_text.chars().count() <= 14 {
+                let ts_start = format_ass_timestamp(slide_start);
+                let ts_end = format_ass_timestamp(slide_end);
+                let bar_y = if impact_text.chars().count() <= 14 {
                     content.push_str(&format!(
-                        "Dialogue: 0,{},{},ImpactWord,,0,0,0,,{{\\fad(80,80)}}{}\n",
-                        format_ass_timestamp(slide_start),
-                        format_ass_timestamp(slide_end),
+                        "Dialogue: 0,{ts_start},{ts_end},ImpactWord,,0,0,0,,{{\\fad(80,80)}}{}\n",
                         escape_ass_text(&impact_text)
                     ));
+                    (height / 2 + (impact_font_size * 3 / 5) + 10).min(height.saturating_sub(20))
                 } else {
-                    let (body, _) = split_balanced_two_lines(&impact_text, 14);
+                    let (body, two_lines) = split_balanced_two_lines(&impact_text, 14);
                     content.push_str(&format!(
-                        "Dialogue: 0,{},{},ImpactWord,,0,0,0,,{{\\fad(80,80)\\fs{impact_phrase_font_size}}}{body}\n",
-                        format_ass_timestamp(slide_start),
-                        format_ass_timestamp(slide_end)
+                        "Dialogue: 0,{ts_start},{ts_end},ImpactWord,,0,0,0,,{{\\fad(80,80)\\fs{impact_phrase_font_size}}}{body}\n",
                     ));
-                }
+                    let offset = if two_lines {
+                        impact_phrase_font_size + 14
+                    } else {
+                        (impact_phrase_font_size * 3 / 4) + 14
+                    };
+                    (height / 2 + offset).min(height.saturating_sub(20))
+                };
+                content.push_str(&format!(
+                    "Dialogue: 1,{ts_start},{ts_end},ImpactAccent,,0,0,0,,{{\\an7\\pos({bar_x},{bar_y})\\fad(80,80)\\p1}}m 0 0 l {bar_w} 0 l {bar_w} {bar_h} l 0 {bar_h}{{\\p0}}\n"
+                ));
             }
             continue;
         }
@@ -515,6 +528,16 @@ pub fn generate_srt_subtitles(
     output_path: &Path,
     max_words: usize,
 ) -> Result<PathBuf> {
+    generate_srt_subtitles_with_offset(transcript, output_path, max_words, 0.0)
+}
+
+/// Writes an SRT file shifting all cue timestamps forward by `time_offset_secs` (e.g. hook + intro duration).
+pub fn generate_srt_subtitles_with_offset(
+    transcript: &Transcript,
+    output_path: &Path,
+    max_words: usize,
+    time_offset_secs: f64,
+) -> Result<PathBuf> {
     let cues = build_subtitle_cues(transcript, max_words, 36);
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -522,6 +545,7 @@ pub fn generate_srt_subtitles(
         }
     }
 
+    let offset = time_offset_secs.max(0.0);
     let blocks: Vec<String> = cues
         .into_iter()
         .enumerate()
@@ -529,8 +553,8 @@ pub fn generate_srt_subtitles(
             format!(
                 "{}\n{} --> {}\n{}",
                 idx + 1,
-                format_srt_timestamp(start),
-                format_srt_timestamp(end),
+                format_srt_timestamp(start + offset),
+                format_srt_timestamp(end + offset),
                 text
             )
         })

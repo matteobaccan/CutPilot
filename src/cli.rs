@@ -10,12 +10,18 @@ use tempfile::TempDir;
 use crate::broll::{BrollResolver, ClipPacing, LocalBrollProvider};
 use crate::composer::{compose_video_with_options, ComposeOptions};
 use crate::config::Settings;
-use crate::director::{direct_edit_plan, DirectorOptions};
+use crate::director::{
+    direct_edit_plan, parse_hook_range, select_best_hook_clip, DirectorDensity, DirectorOptions,
+};
 use crate::media::{ensure_ffmpeg, extract_audio_wav, probe_video, resolve_inga_bin};
-use crate::models::{BrollCue, EditPlan, KeepInterval, ResolvedBroll, SlideStyle, Transcript};
+use crate::models::{
+    BrollCue, EditPlan, HookClip, KeepInterval, ResolvedBroll, SlideStyle, Transcript,
+};
 use crate::planner::check_llm_status;
 use crate::silence::{compute_keep_intervals, cut_video_to_intervals, detect_silences};
-use crate::subtitles::{generate_ass_subtitles, generate_srt_subtitles, load_srt_transcript};
+use crate::subtitles::{
+    generate_ass_subtitles, generate_srt_subtitles_with_offset, load_srt_transcript,
+};
 use crate::transcribe::{check_stt_status, transcribe_audio};
 use crate::vision::VisionConfig;
 
@@ -60,6 +66,21 @@ impl From<CliSlideStyle> for SlideStyle {
         match value {
             CliSlideStyle::Quote => SlideStyle::Quote,
             CliSlideStyle::Rsvp => SlideStyle::Rsvp,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CliDensity {
+    Balanced,
+    Rich,
+}
+
+impl From<CliDensity> for DirectorDensity {
+    fn from(value: CliDensity) -> Self {
+        match value {
+            CliDensity::Balanced => DirectorDensity::Balanced,
+            CliDensity::Rich => DirectorDensity::Rich,
         }
     }
 }
@@ -177,6 +198,10 @@ pub struct RunArgs {
     #[arg(long, value_enum, default_value_t = StylePreset::Standard)]
     pub preset: StylePreset,
 
+    /// Densità dei momenti di arricchimento ('balanced' o 'rich' ~2x).
+    #[arg(long, value_enum)]
+    pub density: Option<CliDensity>,
+
     /// Stile delle slide testuali ('quote' post-parlato o 'rsvp' parola-per-parola).
     #[arg(long, value_enum)]
     pub slide_style: Option<CliSlideStyle>,
@@ -197,6 +222,34 @@ pub struct RunArgs {
     #[arg(long, default_value_t = -22.0, allow_negative_numbers = true)]
     pub bgm_volume: f64,
 
+    /// Video sigla iniziale (inserito dopo eventuale hook e prima del video principale).
+    #[arg(long, conflicts_with = "no_intro")]
+    pub intro: Option<PathBuf>,
+
+    /// Disabilita la sigla intro (anche se configurata in .env o nel piano).
+    #[arg(long)]
+    pub no_intro: bool,
+
+    /// Video sigla finale (aggiunto in coda al video principale).
+    #[arg(long, conflicts_with = "no_outro")]
+    pub outro: Option<PathBuf>,
+
+    /// Disabilita la sigla outro (anche se configurata in .env o nel piano).
+    #[arg(long)]
+    pub no_outro: bool,
+
+    /// Estrae automaticamente un frammento significativo (2-4.5s) come Cold Open iniziale prima dell'intro.
+    #[arg(long, conflicts_with = "no_hook")]
+    pub hook: bool,
+
+    /// Disabilita il Cold Open (anche se presente nel piano).
+    #[arg(long)]
+    pub no_hook: bool,
+
+    /// Intervallo manuale per il Cold Open iniziale (es. '71.8-75.3' o '1:11.8-1:15.3').
+    #[arg(long, conflicts_with = "no_hook")]
+    pub hook_range: Option<String>,
+
     /// Durata minima di ogni B-roll (secondi; default: 2.0 standard, 2.2 youtube-punchy).
     #[arg(long)]
     pub min_broll: Option<f64>,
@@ -205,9 +258,9 @@ pub struct RunArgs {
     #[arg(long)]
     pub max_broll: Option<f64>,
 
-    /// Intervallo minimo tra due B-roll (secondi).
-    #[arg(long, default_value_t = 2.0)]
-    pub min_gap: f64,
+    /// Intervallo minimo tra due B-roll (secondi; default: 2.0 standard, 1.2 youtube-punchy).
+    #[arg(long)]
+    pub min_gap: Option<f64>,
 
     /// Numero fisso di clip per inserto video (se omesso usa ritmo adattivo 1-2 clip per ruolo).
     #[arg(long)]
@@ -278,6 +331,34 @@ pub struct RenderArgs {
     /// Volume base della musica di sottofondo in dB.
     #[arg(long, allow_negative_numbers = true)]
     pub bgm_volume: Option<f64>,
+
+    /// Video sigla iniziale (inserito dopo eventuale hook e prima del video principale).
+    #[arg(long, conflicts_with = "no_intro")]
+    pub intro: Option<PathBuf>,
+
+    /// Disabilita la sigla intro dal piano.
+    #[arg(long)]
+    pub no_intro: bool,
+
+    /// Video sigla finale (aggiunto in coda al video principale).
+    #[arg(long, conflicts_with = "no_outro")]
+    pub outro: Option<PathBuf>,
+
+    /// Disabilita la sigla outro dal piano.
+    #[arg(long)]
+    pub no_outro: bool,
+
+    /// Estrae automaticamente un frammento significativo (2-4.5s) come Cold Open iniziale prima dell'intro.
+    #[arg(long, conflicts_with = "no_hook")]
+    pub hook: bool,
+
+    /// Disabilita il Cold Open dal piano.
+    #[arg(long)]
+    pub no_hook: bool,
+
+    /// Intervallo manuale per il Cold Open iniziale (es. '71.8-75.3' o '1:11.8-1:15.3').
+    #[arg(long, conflicts_with = "no_hook")]
+    pub hook_range: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -352,14 +433,35 @@ fn resolve_bool_override(enable: bool, disable: bool) -> Option<bool> {
     }
 }
 
+fn discover_sibling_packaging_video(input_video: &Path, filename: &str) -> Option<PathBuf> {
+    let parent = input_video.parent()?;
+    let candidate = if parent.as_os_str().is_empty() {
+        PathBuf::from(filename)
+    } else {
+        parent.join(filename)
+    };
+    if !candidate.is_file() {
+        return None;
+    }
+    let same = match (fs::canonicalize(input_video), fs::canonicalize(&candidate)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => input_video == candidate,
+    };
+    if same { None } else { Some(candidate) }
+}
+
 struct EffectiveRenderStyle {
     subtitles: bool,
     slide_style: SlideStyle,
     punch_in: bool,
     bgm_path: Option<PathBuf>,
     bgm_volume_db: f64,
+    intro_path: Option<PathBuf>,
+    outro_path: Option<PathBuf>,
+    hook: Option<HookClip>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_render_style(
     plan: &EditPlan,
     preset_override: Option<StylePreset>,
@@ -370,7 +472,14 @@ fn resolve_render_style(
     no_punch_in: bool,
     bgm_override: Option<&PathBuf>,
     bgm_volume_override: Option<f64>,
-) -> EffectiveRenderStyle {
+    intro_override: Option<&PathBuf>,
+    no_intro: bool,
+    outro_override: Option<&PathBuf>,
+    no_outro: bool,
+    hook_flag: bool,
+    no_hook: bool,
+    hook_range: Option<&str>,
+) -> Result<EffectiveRenderStyle> {
     let mut effective_subs = plan.subtitles_enabled;
     let mut effective_slide = plan.slide_style;
     let mut effective_punch = plan.punch_in;
@@ -399,7 +508,39 @@ fn resolve_render_style(
         effective_punch = punch_ov;
     }
 
-    EffectiveRenderStyle {
+    let intro_path = if no_intro {
+        None
+    } else {
+        intro_override.cloned().or_else(|| plan.intro_path.clone())
+    };
+    let outro_path = if no_outro {
+        None
+    } else {
+        outro_override.cloned().or_else(|| plan.outro_path.clone())
+    };
+    let hook = if no_hook {
+        None
+    } else if let Some(range) = hook_range {
+        Some(parse_hook_range(
+            range,
+            plan.video_info.duration,
+            Some(&plan.transcript),
+        )?)
+    } else if hook_flag {
+        plan.hook.clone().or_else(|| {
+            select_best_hook_clip(
+                &plan.transcript,
+                &plan.broll_cues,
+                plan.video_info.duration,
+                2.0,
+                4.5,
+            )
+        })
+    } else {
+        plan.hook.clone()
+    };
+
+    Ok(EffectiveRenderStyle {
         subtitles: effective_subs,
         slide_style: effective_slide,
         punch_in: effective_punch,
@@ -407,7 +548,10 @@ fn resolve_render_style(
         bgm_volume_db: bgm_volume_override
             .or(plan.bgm_volume_db)
             .unwrap_or(-22.0),
-    }
+        intro_path,
+        outro_path,
+        hook,
+    })
 }
 
 fn print_broll_table(resolved: &[ResolvedBroll], missed: &[BrollCue]) {
@@ -470,7 +614,21 @@ fn render_from_plan(
 
         if export_srt {
             let srt_path = output_path.with_extension("srt");
-            generate_srt_subtitles(&plan.transcript, &srt_path, 5)?;
+            let hook_dur = style
+                .hook
+                .as_ref()
+                .map(|h| (h.end - h.start).max(0.0))
+                .unwrap_or(0.0);
+            let intro_dur = match style.intro_path.as_deref() {
+                Some(p) if p.exists() => probe_video(p)?.duration.max(0.0),
+                _ => 0.0,
+            };
+            generate_srt_subtitles_with_offset(
+                &plan.transcript,
+                &srt_path,
+                5,
+                hook_dur + intro_dur,
+            )?;
             println!(
                 "{} {}",
                 "Sottotitoli SRT salvati:".green(),
@@ -485,6 +643,22 @@ fn render_from_plan(
         &[]
     };
 
+    if let Some(h) = style.hook.as_ref() {
+        println!(
+            "  {} {:.2}s-{:.2}s (\"{}\")",
+            "Cold Open (Hook):".cyan(),
+            h.start,
+            h.end,
+            h.text
+        );
+    }
+    if let Some(intro) = style.intro_path.as_deref() {
+        println!("  {} {}", "Intro:".cyan(), intro.display());
+    }
+    if let Some(outro) = style.outro_path.as_deref() {
+        println!("  {} {}", "Outro:".cyan(), outro.display());
+    }
+
     let options = ComposeOptions {
         ass_subtitle_path: ass_path.as_deref(),
         transcript: Some(&plan.transcript),
@@ -493,6 +667,9 @@ fn render_from_plan(
         punch_in_scale: 1.10,
         bgm_path: style.bgm_path.as_deref(),
         bgm_volume_db: style.bgm_volume_db,
+        intro_path: style.intro_path.as_deref(),
+        outro_path: style.outro_path.as_deref(),
+        hook: style.hook.as_ref(),
         crf: 20,
         preset: "medium",
     };
@@ -538,7 +715,14 @@ fn handle_run(args: RunArgs, settings: &Settings) -> Result<()> {
             args.no_punch_in,
             args.bgm.as_ref(),
             bgm_vol_ov,
-        );
+            args.intro.as_ref(),
+            args.no_intro,
+            args.outro.as_ref(),
+            args.no_outro,
+            args.hook,
+            args.no_hook,
+            args.hook_range.as_deref(),
+        )?;
         let temp_dir = TempDir::new()?;
 
         let rendered = render_from_plan(
@@ -574,16 +758,46 @@ fn handle_run(args: RunArgs, settings: &Settings) -> Result<()> {
         bail!("Video non trovato: {}", input_video.display());
     }
 
-    let (default_slide, default_clips, default_min_broll, default_max_broll, default_punch_in) =
-        match args.preset {
-            StylePreset::YoutubePunchy => (SlideStyle::Rsvp, 2usize, 2.2f64, 3.8f64, true),
-            StylePreset::Standard => (SlideStyle::Quote, 2usize, 2.0f64, 3.2f64, false),
-        };
+    let (
+        default_slide,
+        default_clips,
+        default_min_broll,
+        default_max_broll,
+        default_min_gap,
+        default_max_ratio,
+        default_density,
+        default_punch_in,
+    ) = match args.preset {
+        StylePreset::YoutubePunchy => (
+            SlideStyle::Rsvp,
+            2usize,
+            2.0f64,
+            3.5f64,
+            1.2f64,
+            0.65f64,
+            DirectorDensity::Rich,
+            true,
+        ),
+        StylePreset::Standard => (
+            SlideStyle::Quote,
+            2usize,
+            2.0f64,
+            3.2f64,
+            2.0f64,
+            0.60f64,
+            DirectorDensity::Balanced,
+            false,
+        ),
+    };
 
     let active_slide_style: SlideStyle = args
         .slide_style
         .map(Into::into)
         .unwrap_or(default_slide);
+    let active_density: DirectorDensity = args
+        .density
+        .map(Into::into)
+        .unwrap_or(default_density);
     let active_pacing = match args.broll_clips {
         Some(n) => ClipPacing::Fixed(n),
         None => ClipPacing::Adaptive {
@@ -592,6 +806,7 @@ fn handle_run(args: RunArgs, settings: &Settings) -> Result<()> {
     };
     let active_min_broll = args.min_broll.unwrap_or(default_min_broll);
     let active_max_broll = args.max_broll.unwrap_or(default_max_broll);
+    let active_min_gap = args.min_gap.unwrap_or(default_min_gap);
     let active_punch_in =
         resolve_bool_override(args.punch_in, args.no_punch_in).unwrap_or(default_punch_in);
 
@@ -770,9 +985,10 @@ fn handle_run(args: RunArgs, settings: &Settings) -> Result<()> {
             think_budget: active_think_budget,
             min_duration: active_min_broll,
             max_duration: active_max_broll,
-            min_gap: args.min_gap,
-            max_broll_ratio: 0.6,
+            min_gap: active_min_gap,
+            max_broll_ratio: default_max_ratio,
             slide_style: active_slide_style,
+            density: active_density,
         };
         let plan_res = direct_edit_plan(&transcript, working_info.duration, &director_opts)?;
         cues = plan_res.cues;
@@ -793,6 +1009,9 @@ fn handle_run(args: RunArgs, settings: &Settings) -> Result<()> {
             settings.pixabay_api_key.as_deref(),
             args.local_only,
         );
+        if !topic_tags.is_empty() {
+            resolver.set_topic_tags(topic_tags.clone());
+        }
         if !args.no_vision {
             resolver.set_vision_config(Some(VisionConfig {
                 inga_bin: args
@@ -803,8 +1022,6 @@ fn handle_run(args: RunArgs, settings: &Settings) -> Result<()> {
                 topic_tags: topic_tags.clone(),
                 ..VisionConfig::default()
             }));
-        } else if !topic_tags.is_empty() {
-            resolver.set_topic_tags(topic_tags.clone());
         }
         let (res, missed) = resolver.resolve_all_with_pacing(
             &cues,
@@ -819,6 +1036,44 @@ fn handle_run(args: RunArgs, settings: &Settings) -> Result<()> {
             "4/5 Inserimento B-roll disattivato (--no-broll).".dimmed()
         );
     }
+
+    let active_intro = if args.no_intro {
+        None
+    } else if let Some(p) = args.intro.clone() {
+        Some(p)
+    } else if let Some(p) = settings.intro_video.clone() {
+        Some(p)
+    } else if let Some(p) = discover_sibling_packaging_video(&input_video, "intro.mp4") {
+        println!("  {} {}", "Intro rilevata automaticamente:".cyan(), p.display());
+        Some(p)
+    } else {
+        None
+    };
+    let active_outro = if args.no_outro {
+        None
+    } else if let Some(p) = args.outro.clone() {
+        Some(p)
+    } else if let Some(p) = settings.outro_video.clone() {
+        Some(p)
+    } else if let Some(p) = discover_sibling_packaging_video(&input_video, "outro.mp4") {
+        println!("  {} {}", "Outro rilevata automaticamente:".cyan(), p.display());
+        Some(p)
+    } else {
+        None
+    };
+    let active_hook = if args.no_hook {
+        None
+    } else if let Some(range) = args.hook_range.as_deref() {
+        Some(parse_hook_range(
+            range,
+            working_info.duration,
+            Some(&transcript),
+        )?)
+    } else if args.hook || (args.preset == StylePreset::YoutubePunchy && active_intro.is_some()) {
+        select_best_hook_clip(&transcript, &cues, working_info.duration, 2.0, 4.5)
+    } else {
+        None
+    };
 
     let mut plan = EditPlan {
         input_video: input_video.clone(),
@@ -835,6 +1090,9 @@ fn handle_run(args: RunArgs, settings: &Settings) -> Result<()> {
         bgm_path: args.bgm.clone(),
         bgm_volume_db: args.bgm.as_ref().map(|_| args.bgm_volume),
         topic_tags,
+        intro_path: active_intro.clone(),
+        outro_path: active_outro.clone(),
+        hook: active_hook.clone(),
     };
 
     if let Some(plan_only_path) = args.plan_only.as_ref() {
@@ -868,6 +1126,9 @@ fn handle_run(args: RunArgs, settings: &Settings) -> Result<()> {
         punch_in: active_punch_in,
         bgm_path: args.bgm.clone(),
         bgm_volume_db: args.bgm_volume,
+        intro_path: active_intro,
+        outro_path: active_outro,
+        hook: active_hook,
     };
     println!("{}", "5/5 Esportazione finale...".cyan().bold());
     let rendered = render_from_plan(
@@ -879,11 +1140,12 @@ fn handle_run(args: RunArgs, settings: &Settings) -> Result<()> {
         temp_dir.path(),
     )?;
 
+    let final_info = probe_video(&rendered).unwrap_or_else(|_| working_info.clone());
     println!("\n{}", "Fatto!".green().bold());
     println!("  Output: {}", rendered.display());
     println!(
         "  Durata finale: {:.2}s ({}x{})",
-        working_info.duration, working_info.width, working_info.height
+        final_info.duration, final_info.width, final_info.height
     );
     println!("  Taglio silenzi: {}", if cut_silences { "SI" } else { "NO" });
     println!("  B-roll inseriti: {}/{}", resolved.len(), cues.len());
@@ -919,7 +1181,14 @@ fn handle_render(args: RenderArgs) -> Result<()> {
         args.no_punch_in,
         args.bgm.as_ref(),
         args.bgm_volume,
-    );
+        args.intro.as_ref(),
+        args.no_intro,
+        args.outro.as_ref(),
+        args.no_outro,
+        args.hook,
+        args.no_hook,
+        args.hook_range.as_deref(),
+    )?;
     let use_broll = !args.no_broll;
     let temp_dir = TempDir::new()?;
 
@@ -983,6 +1252,9 @@ fn handle_resolve(args: ResolveArgs, settings: &Settings) -> Result<()> {
         settings.pixabay_api_key.as_deref(),
         args.local_only,
     );
+    if !plan.topic_tags.is_empty() {
+        resolver.set_topic_tags(plan.topic_tags.clone());
+    }
     if !args.no_vision {
         let vision_model = args
             .vision_model
@@ -997,8 +1269,6 @@ fn handle_resolve(args: ResolveArgs, settings: &Settings) -> Result<()> {
             topic_tags: plan.topic_tags.clone(),
             ..VisionConfig::default()
         }));
-    } else if !plan.topic_tags.is_empty() {
-        resolver.set_topic_tags(plan.topic_tags.clone());
     }
     let (resolved, missed) = resolver.resolve_all_with_pacing(
         &plan.broll_cues,

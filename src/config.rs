@@ -15,6 +15,8 @@ pub struct Settings {
     pub cache_dir: PathBuf,
     pub pexels_api_key: Option<String>,
     pub pixabay_api_key: Option<String>,
+    pub intro_video: Option<PathBuf>,
+    pub outro_video: Option<PathBuf>,
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -56,6 +58,8 @@ impl Settings {
                 .unwrap_or_else(|| PathBuf::from(".autovideo_cache")),
             pexels_api_key: non_empty_env("PEXELS_API_KEY"),
             pixabay_api_key: non_empty_env("PIXABAY_API_KEY"),
+            intro_video: non_empty_env("INTRO_VIDEO").map(PathBuf::from),
+            outro_video: non_empty_env("OUTRO_VIDEO").map(PathBuf::from),
         }
     }
 }

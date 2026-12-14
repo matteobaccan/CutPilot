@@ -638,7 +638,7 @@ impl PixabayProvider {
         let params = [
             ("key", self.api_key.as_str()),
             ("q", query),
-            ("per_page", "15"),
+            ("per_page", "25"),
             ("video_type", video_type),
             ("safesearch", "true"),
             ("order", "popular"),

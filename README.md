@@ -6,7 +6,7 @@ Strumento CLI nativo in **Rust** per montare automaticamente video parlati mante
 2. **Trascrizione locale con Inga STT (`inga transcribe`)**: trascrive il parlato con timestamp parola-per-parola (`WordTimestamp`) usando modelli Whisper (default `hf://openai/whisper-large-v3-turbo`) e Silero VAD opzionale; puoi salvare il JSON completo con `--save-transcript` e riutilizzarlo istantaneamente con `--from-transcript` (oppure `--from-srt` per soli segmenti SRT).
 3. **Regista AI locale a 2 passaggi per Atti (`src/director.rs`)**: divide la trascrizione in atti con righe numerate (`[L0]..[Ln]`) per coprire in modo equilibrato tutto il video (`--think-budget` opzionale, default `0` per restare veloce su GPU da 4 GB), individua **emozioni/allusioni/contrasti**, **risposte forti** (allineate ai `WordTimestamp` reali con ricerca text-first) e **parole di svolta** (`ImpactWord`), quindi progetta `visual_brief` e query visive in inglese senza mai inviare omonimi/marchi ambigui. Default `hf://Qwen/Qwen3-4B-GGUF` (4 GB VRAM); per GPU da 8+ GB puoi usare `--llm-model hf://Qwen/Qwen3-8B-GGUF`.
 4. **Giudice Visivo locale Vision (`src/vision.rs`) & Sequenze B-roll**: raccoglie candidati da `assets/broll/` -> Pixabay/Pexels, genera una griglia numerata dei fotogrammi e la fa ispezionare al modello Vision locale `hf://unsloth/gemma-4-E2B-it-GGUF` via `inga --image`, scartando green screen, testi o falsi omonimi e scaricando solo le clip migliori (`--no-vision` per disabilitarlo).
-5. **Composizione Dual-Slide, Punch-in, BGM e Respiro Audio (`render`)**: sovrappone sequenze B-roll (`2` clip in `standard`, `3` clip in `youtube-punchy`), **slide bianche RSVP parola-per-parola** per le risposte forti, **card scure `#181a1f` `ImpactWord`** per singole parole di svolta, **Quote Card** post-parlato (`--slide-style quote`), zoom **punch-in** `1.10x` sullo speaker (`--punch-in`), musica con ducking `sidechaincompress` + calo di respiro (`0.12x`) sotto le slide forti (`--bgm`) e sottotitoli `.ass`/`.srt` opzionali.
+5. **Composizione Dual-Slide, Punch-in, BGM e Packaging YouTube (`render`)**: sovrappone sequenze B-roll adattive (`1–2` clip per ruolo/durata), **slide bianche RSVP parola-per-parola** per le risposte forti, **card scure `#181a1f`** con barra d'accento ciano per concetti chiave (`2–5` parole), **Quote Card** post-parlato (`--slide-style quote`), zoom **punch-in** `1.10x` sullo speaker (`--punch-in`), musica con ducking + calo di respiro (`--bgm`), confezionamento opzionale **Cold Open (Hook) → Intro → Video → Outro** (`--hook`, `--hook-range`, `--intro`, `--outro`, rilevazione automatica di `intro.mp4`/`outro.mp4` adiacenti e bilanciamento automatico del volume audio) e sottotitoli `.ass`/`.srt` sincronizzati.
 
 ---
 
@@ -42,6 +42,7 @@ Strumento CLI nativo in **Rust** per montare automaticamente video parlati mante
    - `CACHE_DIR`: cartella di cache per le clip stock scaricate (default: `.autovideo_cache`)
    - `PIXABAY_API_KEY`: chiave gratuita Pixabay (consigliata come sorgente stock)
    - `PEXELS_API_KEY`: chiave Pexels (opzionale; Pexels non rilascia più facilmente nuove chiavi API)
+   - `INTRO_VIDEO` / `OUTRO_VIDEO`: percorsi opzionali predefiniti per sigla iniziale e finale del canale
 
 4. **Clip B-roll locali (opzionale)**:
    Inserisci i tuoi video in `assets\broll\` con nomi descrittivi (es. `raspberry_pi_server.mp4`). Puoi aggiungere un file `assets\broll\catalog.json` opzionale:
@@ -70,17 +71,20 @@ Montaggio standard con taglio silenzi, sequenze da 2 clip (`2.0s–3.0s`), slide
 .\target\release\autovideo.exe run mio_video.mp4 --cut-silences --subtitles -o risultato.mp4
 ```
 
-Stile rapido YouTube (`--preset youtube-punchy`: sequenze da 3 clip, slide RSVP word-flash bianco/nero durante il parlato, zoom `--punch-in` alternato sullo speaker, senza sottotitoli fissi):
+Stile rapido YouTube (`--preset youtube-punchy`: attiva automaticamente `--density rich` per circa il doppio dei momenti visivi, ritmo adattivo `1–2` clip, slide RSVP word-flash bianco/nero durante il parlato, zoom `--punch-in` alternato sullo speaker, auto-rilevamento di `intro.mp4`/`outro.mp4` nella cartella del video con Hook iniziale, senza sottotitoli fissi):
 ```powershell
 .\target\release\autovideo.exe run mio_video.mp4 --cut-silences --preset youtube-punchy --bgm musica.mp3 --bgm-volume -22 -o risultato.mp4
 ```
 
 Opzioni di stile personalizzabili singolarmente (su `run`, `resolve` o `render`):
 - `--preset <standard|youtube-punchy>`: profilo completo preconfigurato
+- `--density <balanced|rich>`: densità dei momenti di arricchimento del Regista Pass 1 (`balanced` in `standard`, `rich` ~2x di default in `youtube-punchy`)
 - `--slide-style <quote|rsvp>`: `quote` = citazione post-parlato su sfondo sfocato/scurito; `rsvp` = flash parola-per-parola nero su sfondo bianco pieno
-- `--broll-clips N`: numero di clip consecutive per ogni inserto video (`2` in `standard`, `3` in `youtube-punchy`, con guardia minima `>= 0.9s`/clip)
+- `--broll-clips N`: numero di clip consecutive per ogni inserto video (se omesso usa ritmo adattivo `1–2` clip per ruolo/durata, con guardia minima `>= 0.9s`/clip)
 - `--punch-in` / `--no-punch-in`: zoom `1.10x` alternato sugli intervalli visibili dello speaker
 - `--bgm <file.mp3|wav>` e `--bgm-volume <dB>`: sottofondo musicale in loop con ducking automatico (`sidechaincompress`) e respiro audio (`0.12x`) sotto le slide RSVP/Impact
+- `--hook` / `--hook-range <inizio-fine>` / `--no-hook`: inserisce in testa un **Cold Open** pulito di 2–4.5s estratto dal corpo del video (automatico dalla migliore frase o manuale, es. `71.8-75.3`), prima dell'intro (attivo di default in `youtube-punchy` se è presente un'intro)
+- `--intro <file.mp4>` / `--no-intro` e `--outro <file.mp4>` / `--no-outro`: confeziona il montato nella sequenza **Hook → Intro → Video → Outro** (se non specificati, cerca anche `intro.mp4`/`outro.mp4` nella stessa cartella del video o in `INTRO_VIDEO`/`OUTRO_VIDEO`), normalizzando risoluzione (`lanczos`), fps e bilanciamento loudness audio (`volumedetect` + limiter) oltre a shiftare eventuale `.srt`
 - `--save-transcript <file.json>` / `--from-transcript <file.json>`: salva e ricarica la trascrizione completa con `WordTimestamp` per sincronia RSVP al millisecondo senza rieseguire STT
 - `--vision-model <modello>` / `--no-vision` / `--think-budget <N>`: personalizza o disattiva il giudice visivo Vision e il budget di ragionamento del Regista Pass 1
 
@@ -115,8 +119,8 @@ Cerca e scarica le clip B-roll (locali → Pixabay/Pexels) aggiornando `resolved
 Esporta il video finale a partire da un `piano.json` risolto (eventualmente modificato a mano; supporto `kind: "video" | "slide"`, override stile, punch-in e BGM):
 ```powershell
 .\target\release\autovideo.exe render piano.json --subtitles -o risultato.mp4
-# oppure applicando override di stile / musica al volo:
-.\target\release\autovideo.exe render piano.json --preset youtube-punchy --bgm musica.mp3 --max-broll 3.0 -o risultato.mp4
+# oppure applicando override di stile / musica / packaging al volo:
+.\target\release\autovideo.exe render piano.json --preset youtube-punchy --hook --intro intro.mp4 --outro outro.mp4 --bgm musica.mp3 -o risultato.mp4
 ```
 
 ### Esempio di workflow modulare passo-passo

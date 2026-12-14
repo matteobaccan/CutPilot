@@ -4,7 +4,7 @@ use std::process::Command;
 use autovideo::composer::{compose_video, compose_video_with_options, ComposeOptions};
 use autovideo::media::{ensure_ffmpeg, probe_video};
 use autovideo::models::{
-    BrollCue, BrollSource, CueKind, EditorialRole, ResolvedBroll, SlideStyle, Transcript,
+    BrollCue, BrollSource, CueKind, EditorialRole, HookClip, ResolvedBroll, SlideStyle, Transcript,
     TranscriptSegment, WordTimestamp,
 };
 use autovideo::silence::{compute_keep_intervals, cut_video_to_intervals, detect_silences};
@@ -355,6 +355,7 @@ fn test_ffmpeg_rsvp_punchin_and_bgm_ducking() {
         bgm_volume_db: -22.0,
         crf: 20,
         preset: "ultrafast",
+        ..Default::default()
     };
 
     compose_video_with_options(&base_video, &base_info, &slides, &out_video, &opts).unwrap();
@@ -626,4 +627,146 @@ fn test_ffmpeg_contiguous_broll_sequence_has_no_flash() {
     assert!(b_before > 180 && r_before < 50 && g_before < 50);
     let (r_after, g_after, b_after) = sample_top_center_rgb(&ffmpeg_bin, &out_video, 4.5);
     assert!(b_after > 180 && r_after < 50 && g_after < 50);
+}
+
+#[test]
+fn test_ffmpeg_cold_open_hook_intro_outro_packaging() {
+    let (ffmpeg_bin, _) = ensure_ffmpeg().expect("ffmpeg installed");
+    let dir = TempDir::new().unwrap();
+
+    let base_video = dir.path().join("base.mp4");
+    let intro_video = dir.path().join("intro_720p_silent.mp4");
+    let outro_video = dir.path().join("outro.mp4");
+    let packaged_video = dir.path().join("packaged.mp4");
+
+    // 6s base video: blue 0-3s, magenta 3-5s (hook target), blue 5-6s, 640x360 @25fps + 440Hz audio
+    let st_base = Command::new(&ffmpeg_bin)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=640x360:r=25:d=3",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=magenta:s=640x360:r=25:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=640x360:r=25:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:d=6",
+            "-filter_complex",
+            "[0:v][1:v][2:v]concat=n=3:v=1:a=0[vout]",
+            "-map",
+            "[vout]",
+            "-map",
+            "3:a",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&base_video)
+        .status()
+        .expect("generate base video");
+    assert!(st_base.success());
+
+    // 1.5s silent 1280x720 @30fps green intro (tests resolution/fps normalization + anullsrc synthesis)
+    let st_intro = Command::new(&ffmpeg_bin)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=1280x720:r=30:d=1.5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(&intro_video)
+        .status()
+        .expect("generate silent intro");
+    assert!(st_intro.success());
+
+    // 1.5s red 640x360 @25fps outro with 220Hz audio
+    let st_outro = Command::new(&ffmpeg_bin)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=640x360:r=25:d=1.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=220:d=1.5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&outro_video)
+        .status()
+        .expect("generate outro");
+    assert!(st_outro.success());
+
+    let base_info = probe_video(&base_video).unwrap();
+    let hook = HookClip {
+        start: 3.0,
+        end: 4.5,
+        text: "Hook test".to_string(),
+    };
+    let opts = ComposeOptions {
+        intro_path: Some(&intro_video),
+        outro_path: Some(&outro_video),
+        hook: Some(&hook),
+        preset: "ultrafast",
+        ..Default::default()
+    };
+
+    compose_video_with_options(&base_video, &base_info, &[], &packaged_video, &opts).unwrap();
+
+    let out_info = probe_video(&packaged_video).unwrap();
+    assert_eq!(out_info.width, 640);
+    assert_eq!(out_info.height, 360);
+    assert!(out_info.has_audio);
+    assert!(
+        (10.1..=10.9).contains(&out_info.duration),
+        "expected ~10.5s total duration, got {:.2}s",
+        out_info.duration
+    );
+
+    // 0.7s -> Hook (magenta)
+    let (rh, gh, bh) = sample_top_center_rgb(&ffmpeg_bin, &packaged_video, 0.7);
+    assert!(rh > 180 && bh > 180 && gh < 60, "expected magenta hook at 0.7s, got ({rh},{gh},{bh})");
+
+    // 2.2s -> Intro (green)
+    let (ri, gi, bi) = sample_top_center_rgb(&ffmpeg_bin, &packaged_video, 2.2);
+    assert!(gi > 100 && ri < 60 && bi < 60, "expected green intro at 2.2s, got ({ri},{gi},{bi})");
+
+    // 4.0s -> Main start (blue)
+    let (rm, gm, bm) = sample_top_center_rgb(&ffmpeg_bin, &packaged_video, 4.0);
+    assert!(bm > 180 && rm < 60 && gm < 60, "expected blue main at 4.0s, got ({rm},{gm},{bm})");
+
+    // 9.7s -> Outro (red)
+    let (ro, go, bo) = sample_top_center_rgb(&ffmpeg_bin, &packaged_video, 9.7);
+    assert!(ro > 180 && go < 60 && bo < 60, "expected red outro at 9.7s, got ({ro},{go},{bo})");
 }

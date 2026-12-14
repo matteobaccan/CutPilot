@@ -13,12 +13,16 @@ use autovideo::composer::{
 };
 use autovideo::director::{
     align_complete_statement, align_text_to_words, build_numbered_lines, clean_impact_word,
-    curate_dramaturgy_beats, is_valid_strong_answer, partition_into_acts, pass1_act_schema,
-    pass2_video_shots_schema, NarrativeBeat,
+    curate_dramaturgy_beats, curate_dramaturgy_beats_with_density, is_valid_strong_answer,
+    parse_hook_range, partition_into_acts, pass1_act_schema, pass1_act_schema_with_density,
+    pass2_video_shots_schema, select_best_hook_clip, DirectorDensity, NarrativeBeat,
+};
+use autovideo::media::{
+    compute_packaging_gain_db, parse_volumedetect_output, AudioVolumeStats,
 };
 use autovideo::models::{
-    BrollCue, BrollSource, CueKind, EditorialRole, Orientation, ResolvedBroll, Transcript,
-    TranscriptSegment, VideoInfo, WordTimestamp,
+    BrollCue, BrollSource, CueKind, EditPlan, EditorialRole, Orientation, ResolvedBroll,
+    Transcript, TranscriptSegment, VideoInfo, WordTimestamp,
 };
 use autovideo::planner::{
     align_slide_cues_after_speech, broll_cues_json_schema, broll_cues_json_schema_with_bounds,
@@ -31,7 +35,8 @@ use autovideo::vision::{
 use autovideo::silence::{compute_keep_intervals, parse_silencedetect_output};
 use autovideo::subtitles::{
     build_subtitle_cues, format_ass_timestamp, generate_ass_subtitles, generate_rsvp_slides_ass,
-    generate_slides_ass, generate_srt_subtitles, load_srt_transcript,
+    generate_slides_ass, generate_srt_subtitles, generate_srt_subtitles_with_offset,
+    load_srt_transcript,
 };
 use autovideo::transcribe::parse_inga_transcript_json;
 use serde_json::json;
@@ -1621,4 +1626,222 @@ fn test_director_think_stripping_transcript_json_vision_and_impact() {
         multi_text.contains("ImpactWord,,0,0,0,,{\\fad(80,80)\\fs") && multi_text.contains("\\N"),
         "expected scaled two-line ImpactWord card, got:\n{multi_text}"
     );
+
+    // 12. parse_hook_range, select_best_hook_clip, generate_srt_subtitles_with_offset, EditPlan retrocompat
+    let hook_tr = Transcript {
+        language: "it".to_string(),
+        segments: vec![
+            TranscriptSegment {
+                id: 0,
+                start: 5.0,
+                end: 8.5,
+                text: "Benvenuti al canale oggi parliamo.".to_string(),
+                words: Vec::new(),
+            },
+            TranscriptSegment {
+                id: 1,
+                start: 71.8,
+                end: 75.2,
+                text: "Sicuramente è più efficiente PHP.".to_string(),
+                words: Vec::new(),
+            },
+            TranscriptSegment {
+                id: 2,
+                start: 166.2,
+                end: 171.6,
+                text: "in quanto mancante attualmente una distro server.".to_string(),
+                words: Vec::new(),
+            },
+        ],
+    };
+
+    let parsed_s = parse_hook_range("71.8-75.2", 200.0, Some(&hook_tr)).unwrap();
+    assert!((parsed_s.start - 71.8).abs() < 1e-3);
+    assert!((parsed_s.end - 75.2).abs() < 1e-3);
+    assert!(parsed_s.text.contains("PHP"));
+
+    let parsed_mmss = parse_hook_range("1:11.8..1:15.2", 200.0, Some(&hook_tr)).unwrap();
+    assert!((parsed_mmss.start - 71.8).abs() < 1e-3);
+    assert!((parsed_mmss.end - 75.2).abs() < 1e-3);
+
+    assert!(parse_hook_range("75.0-72.0", 200.0, None).is_err());
+    assert!(parse_hook_range("75.0-75.2", 200.0, None).is_err());
+    assert!(parse_hook_range("195.0-205.0", 200.0, None).is_err());
+
+    let hook_cues = vec![
+        BrollCue {
+            start: 5.0,
+            end: 8.5,
+            kind: CueKind::Slide,
+            role: EditorialRole::StrongAnswer,
+            slide_text: Some("Benvenuti al canale oggi parliamo.".to_string()),
+            ..Default::default()
+        },
+        BrollCue {
+            start: 71.8,
+            end: 75.2,
+            kind: CueKind::Slide,
+            role: EditorialRole::StrongAnswer,
+            slide_text: Some("Sicuramente è più efficiente PHP.".to_string()),
+            ..Default::default()
+        },
+        BrollCue {
+            start: 166.2,
+            end: 170.2,
+            kind: CueKind::Slide,
+            role: EditorialRole::StrongAnswer,
+            slide_text: Some("in quanto mancante attualmente una distro server.".to_string()),
+            ..Default::default()
+        },
+    ];
+    let best_hook = select_best_hook_clip(&hook_tr, &hook_cues, 200.0, 2.0, 4.5)
+        .expect("select best hook clip");
+    assert!(best_hook.text.contains("PHP"), "got: {}", best_hook.text);
+    assert!((best_hook.start - 71.72).abs() < 0.02);
+    assert!((best_hook.end - 75.30).abs() < 0.02);
+
+    // Fallback sui segmenti quando non ci sono StrongAnswer
+    let fallback_hook = select_best_hook_clip(&hook_tr, &[], 200.0, 2.0, 4.5)
+        .expect("fallback hook from segments");
+    assert!(fallback_hook.text.contains("PHP"));
+
+    let srt_offset_path = dir.path().join("offset.srt");
+    generate_srt_subtitles_with_offset(&hook_tr, &srt_offset_path, 8, 6.0).unwrap();
+    let srt_offset_txt = fs::read_to_string(&srt_offset_path).unwrap();
+    assert!(srt_offset_txt.contains("00:00:11,000 --> 00:00:14,500"), "got:\n{srt_offset_txt}");
+
+    let legacy_plan_json = json!({
+        "input_video": "in.mp4",
+        "working_video": "in.mp4",
+        "video_info": {
+            "path": "in.mp4",
+            "width": 640,
+            "height": 360,
+            "fps": 25.0,
+            "duration": 10.0,
+            "has_audio": true
+        },
+        "cut_silences": false,
+        "transcript": { "language": "it", "segments": [] }
+    });
+    let legacy_plan: EditPlan = serde_json::from_value(legacy_plan_json).expect("legacy EditPlan");
+    assert!(legacy_plan.intro_path.is_none());
+    assert!(legacy_plan.outro_path.is_none());
+    assert!(legacy_plan.hook.is_none());
+
+    // 13. Rich density schemas & curation + subordinate prefix filter + packaging audio gain + ImpactAccent bar
+    let rich_schema = pass1_act_schema_with_density(5, 18, DirectorDensity::Rich);
+    assert_eq!(rich_schema["properties"]["video_scenes"]["minItems"], 4);
+    assert_eq!(rich_schema["properties"]["video_scenes"]["maxItems"], 5);
+    assert_eq!(rich_schema["properties"]["strong_answer"]["minItems"], 1);
+    assert_eq!(rich_schema["properties"]["strong_answer"]["maxItems"], 3);
+    assert_eq!(rich_schema["properties"]["impact_word"]["minItems"], 1);
+    assert_eq!(rich_schema["properties"]["impact_word"]["maxItems"], 3);
+
+    assert!(!is_valid_strong_answer(
+        "in quanto mancante attualmente una distro server.",
+        166.0,
+        200.0
+    ));
+    assert!(!is_valid_strong_answer(
+        "in modo che sia compilato su ARM.",
+        129.0,
+        200.0
+    ));
+    assert!(!is_valid_strong_answer(
+        "in un qualcosa che sia meglio dal punto di vista server.",
+        51.6,
+        200.0
+    ));
+
+    let hook_frag_tr = Transcript {
+        language: "it".to_string(),
+        segments: vec![
+            TranscriptSegment {
+                id: 0,
+                start: 51.6,
+                end: 54.9,
+                text: "in un qualcosa che sia meglio dal punto di vista server.".to_string(),
+                words: Vec::new(),
+            },
+            TranscriptSegment {
+                id: 1,
+                start: 71.8,
+                end: 75.2,
+                text: "Allora, sicuramente è più efficiente PHP.".to_string(),
+                words: Vec::new(),
+            },
+        ],
+    };
+    let clean_hook = select_best_hook_clip(&hook_frag_tr, &[], 200.0, 2.0, 4.5)
+        .expect("select clean non-subordinate hook");
+    assert!(
+        clean_hook.text.contains("PHP"),
+        "expected PHP hook instead of fragment, got: {}",
+        clean_hook.text
+    );
+
+    let mut dense_beats = Vec::new();
+    for i in 0..5 {
+        let base_t = 25.0 + (i as f64) * 32.0;
+        dense_beats.push(NarrativeBeat {
+            start: base_t,
+            end: base_t + 3.0,
+            spoken_excerpt: format!("Risposta netta numero {i} molto chiara."),
+            role: EditorialRole::StrongAnswer,
+            emotion: "chiarezza".to_string(),
+            visual_idea: format!("Risposta netta numero {i} molto chiara."),
+        });
+        dense_beats.push(NarrativeBeat {
+            start: base_t + 12.0,
+            end: base_t + 14.0,
+            spoken_excerpt: format!("Concetto chiave numero {i} su server."),
+            role: EditorialRole::ImpactWord,
+            emotion: "svolta".to_string(),
+            visual_idea: format!("Server compatto numero {i}"),
+        });
+    }
+    let curated_rich =
+        curate_dramaturgy_beats_with_density(dense_beats, 200.0, 1.2, DirectorDensity::Rich);
+    let rich_strong_count = curated_rich
+        .iter()
+        .filter(|b| b.role == EditorialRole::StrongAnswer)
+        .count();
+    let rich_impact_count = curated_rich
+        .iter()
+        .filter(|b| b.role == EditorialRole::ImpactWord)
+        .count();
+    assert_eq!(rich_strong_count, 5);
+    assert_eq!(rich_impact_count, 5);
+
+    let vd_sample = "[Parsed_volumedetect_0 @ 0x1] mean_volume: -27.4 dB\n[Parsed_volumedetect_0 @ 0x1] max_volume: -4.4 dB\n";
+    let parsed_vd = parse_volumedetect_output(vd_sample).expect("parse volumedetect");
+    assert_eq!(
+        parsed_vd,
+        AudioVolumeStats {
+            mean_db: -27.4,
+            max_db: -4.4
+        }
+    );
+    let intro_gain = compute_packaging_gain_db(
+        AudioVolumeStats {
+            mean_db: -17.5,
+            max_db: -0.6,
+        },
+        -19.0,
+    );
+    let outro_gain = compute_packaging_gain_db(
+        AudioVolumeStats {
+            mean_db: -20.2,
+            max_db: -4.2,
+        },
+        -19.0,
+    );
+    let main_gain = compute_packaging_gain_db(parsed_vd, -19.0);
+    assert!((intro_gain - (-1.5)).abs() < 0.05, "intro_gain={intro_gain}");
+    assert!((outro_gain - 1.2).abs() < 0.05, "outro_gain={outro_gain}");
+    assert!((main_gain - 6.9).abs() < 0.05, "main_gain={main_gain}");
+
+    assert!(dual_text.contains("Style: ImpactAccent"));
+    assert!(dual_text.contains("Dialogue: 1,") && dual_text.contains("ImpactAccent,,0,0,0,,"));
 }
