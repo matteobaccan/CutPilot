@@ -223,7 +223,7 @@ pub fn judge_candidates_with_vision(
     judge_candidates_with_vision_and_tags(cue, thumb_paths, &[], cfg)
 }
 
-/// Valuta le miniature B-roll candidate tramite il modello Vision locale, sfruttando opzionalmente i tag stock.
+/// Evaluates candidate B-roll thumbnails using a local Vision model, optionally leveraging stock tags.
 pub fn judge_candidates_with_vision_and_tags(
     cue: &BrollCue,
     thumb_paths: &[PathBuf],
@@ -358,7 +358,7 @@ pub fn rank_indices_from_judgments(
         .collect()
 }
 
-/// Seleziona i candidati ordinati preferendo punteggi di alta qualità (>= preferred_score) senza diluirli con clip mediocri.
+/// Selects ranked candidates preferring high-quality scores (>= preferred_score) without diluting good clips with mediocre ones.
 pub fn select_ranked_candidates(
     judgments: &[TileJudgment],
     total: usize,

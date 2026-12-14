@@ -86,7 +86,7 @@ fn format_fps_str(fps: f64) -> String {
     }
 }
 
-/// Raggruppa gli indici consecutivi dei B-roll video con intervalli contigui (gap <= 0.06s).
+/// Groups consecutive B-roll video indices whose cue intervals are contiguous (<= 0.06s gap).
 pub fn group_contiguous_broll_runs(video_brolls: &[&ResolvedBroll]) -> Vec<Vec<usize>> {
     let mut runs: Vec<Vec<usize>> = Vec::new();
     for i in 0..video_brolls.len() {

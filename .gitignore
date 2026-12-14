@@ -2,24 +2,24 @@
 # Copyright (c) 2026 Matteo Baccan
 # https://github.com/matteobaccan/CutPilot
 
-# Build Rust e pacchetti release
+# Rust build artifacts and release archives
 /target/
 /dist/
 
-# Tool esterni locali (inga, ffmpeg, ffprobe)
+# Standalone local binaries (inga, ffmpeg, ffprobe)
 /tool/
 
-# Cartelle locali di lavoro / test / output / cache
+# Local working, test, output, and cache directories
 /video/
 /output/
 .autovideo_cache/
 .cutpilot_cache/
 
-# Configurazione locale con chiavi e percorsi
+# Local environment configuration with keys and paths
 .env
 .env.local
 
-# Media e sottotitoli generati o di test
+# Generated or test media and subtitle files
 *.mp4
 *.mov
 *.mkv
@@ -32,13 +32,13 @@
 *.srt
 *.vtt
 
-# Eventuali pesi di modelli AI locali
+# Local AI model weights
 *.gguf
 *.bin
 *.safetensors
 *.onnx
 
-# Residui/cache e file di sistema
+# Python caches, logs, and OS metadata files
 __pycache__/
 *.py[cod]
 *.log
@@ -46,5 +46,5 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 
-# Mantieni la cartella B-roll vuota nel repo
+# Keep empty local B-roll folder tracked in repository
 !assets/broll/.gitkeep

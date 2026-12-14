@@ -265,7 +265,7 @@ pub struct AudioVolumeStats {
     pub max_db: f64,
 }
 
-/// Calcola un guadagno in dB limitato per portare il volume medio vicino a `target_mean_db` evitando clipping sui picchi.
+/// Computes a bounded dB gain to bring a clip's mean volume near `target_mean_db` without excessive peak limiting.
 pub fn compute_packaging_gain_db(stats: AudioVolumeStats, target_mean_db: f64) -> f64 {
     let raw_gain = target_mean_db - stats.mean_db;
     let headroom_cap = (-1.5 - stats.max_db).max(0.0) + 4.0;

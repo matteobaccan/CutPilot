@@ -33,7 +33,7 @@ use crate::vision::VisionConfig;
 #[command(
     name = "cutpilot",
     version,
-    about = "Montaggio automatico per video parlato: tagli silenzi, B-roll ibridi e sottotitoli in locale.",
+    about = "Local AI video editor for talking-head videos: silence cuts, hybrid B-roll, dual slides, and subtitles.",
     arg_required_else_help = true
 )]
 pub struct Cli {
@@ -43,13 +43,13 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// Elabora un video parlato: taglio silenzi opzionale, B-roll ibridi e sottotitoli opzionali.
+    /// Process a talking-head video: optional silence cutting, hybrid B-roll, and optional subtitles.
     Run(RunArgs),
-    /// Risolve e scarica le clip B-roll (locali / Pexels / Pixabay) per un EditPlan JSON esistente.
+    /// Resolve and download B-roll clips (local / Pexels / Pixabay) for an existing EditPlan JSON.
     Resolve(ResolveArgs),
-    /// Renderizza un video a partire da un EditPlan JSON salvato (eventualmente modificato).
+    /// Render a final video from a saved (optionally edited) EditPlan JSON.
     Render(RenderArgs),
-    /// Verifica dipendenze locali (FFmpeg, Inga, B-roll locali e chiavi API).
+    /// Check local dependencies (FFmpeg, Inga, local B-roll directory, and API keys).
     Check,
 }
 
@@ -91,314 +91,314 @@ impl From<CliDensity> for DirectorDensity {
 
 #[derive(Args, Debug)]
 pub struct RunArgs {
-    /// Percorso del video parlato di partenza (ometti se usi --from-plan).
+    /// Path to the input talking-head video (omit when using --from-plan).
     pub input_video: Option<PathBuf>,
 
-    /// Percorso del video montato finale (default: <nome>_edited.mp4).
+    /// Path to the final edited video (default: <name>_edited.mp4).
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
-    /// Taglia automaticamente silenzi e pause morte.
+    /// Automatically cut dead silences and pauses.
     #[arg(long, conflicts_with = "no_cut_silences")]
     pub cut_silences: bool,
 
-    /// Disabilita il taglio dei silenzi (default).
+    /// Disable silence cutting (default).
     #[arg(long)]
     pub no_cut_silences: bool,
 
-    /// Inserisci automaticamente clip B-roll mantenendo il tuo audio (default: attivo).
+    /// Automatically insert B-roll clips while keeping original audio (default: enabled).
     #[arg(long, conflicts_with = "no_broll")]
     pub broll: bool,
 
-    /// Disabilita l'inserimento dei B-roll.
+    /// Disable B-roll insertion.
     #[arg(long)]
     pub no_broll: bool,
 
-    /// Imprimi sottotitoli sincronizzati nel video.
+    /// Burn synchronized subtitles into the video.
     #[arg(long, conflicts_with = "no_subtitles")]
     pub subtitles: bool,
 
-    /// Disabilita i sottotitoli impressi nel video.
+    /// Disable burned-in subtitles.
     #[arg(long)]
     pub no_subtitles: bool,
 
-    /// Esporta anche il file .srt accanto al video finale.
+    /// Also export an .srt subtitle file next to the output video.
     #[arg(long)]
     pub export_srt: bool,
 
-    /// Soglia dB per rilevare i silenzi.
+    /// dB threshold for silence detection.
     #[arg(long, default_value_t = -35.0, allow_negative_numbers = true)]
     pub silence_db: f64,
 
-    /// Durata minima del silenzio (secondi).
+    /// Minimum silence duration (seconds).
     #[arg(long, default_value_t = 0.5)]
     pub min_silence: f64,
 
-    /// Margine mantenuto ai lati del parlato (secondi).
+    /// Padding preserved around speech segments (seconds).
     #[arg(long, default_value_t = 0.12)]
     pub silence_pad: f64,
 
-    /// Cartella locale per le clip B-roll.
+    /// Local directory for personal B-roll clips.
     #[arg(long)]
     pub broll_dir: Option<PathBuf>,
 
-    /// Usa solo clip dalla cartella locale (ignora Pexels/Pixabay).
+    /// Use only clips from the local B-roll directory (skip Pexels/Pixabay).
     #[arg(long)]
     pub local_only: bool,
 
-    /// Codice lingua Whisper (es. 'it', 'en').
+    /// Whisper language code (e.g. 'en', 'it').
     #[arg(long)]
     pub language: Option<String>,
 
-    /// Modello STT per Inga (es. 'hf://openai/whisper-large-v3-turbo' o percorso locale).
+    /// Inga STT model (e.g. 'hf://openai/whisper-large-v3-turbo' or local path).
     #[arg(long, alias = "whisper-model")]
     pub stt_model: Option<String>,
 
-    /// Eseguibile Inga (default: tool/inga.exe o 'inga' nel PATH).
+    /// Inga executable path (default: tool/inga.exe or 'inga' in PATH).
     #[arg(long, alias = "whisper-bin")]
     pub inga_bin: Option<String>,
 
-    /// Modello Silero VAD opzionale per trascrivere solo il parlato.
+    /// Optional Silero VAD model to transcribe speech-only regions.
     #[arg(long)]
     pub vad_model: Option<String>,
 
-    /// URL di un server Whisper/Inga HTTP locale compatibile OpenAI.
+    /// URL of a local OpenAI-compatible Whisper/Inga HTTP server.
     #[arg(long)]
     pub whisper_url: Option<String>,
 
-    /// Modello LLM locale per Inga (es. 'hf://Qwen/Qwen3-4B-GGUF' o percorso .gguf).
+    /// Local LLM model for Inga (e.g. 'hf://Qwen/Qwen3-4B-GGUF' or .gguf path).
     #[arg(long, alias = "ollama-model")]
     pub llm_model: Option<String>,
 
-    /// URL base opzionale di `inga serve` (se omesso usa la CLI diretta).
+    /// Optional base URL of `inga serve` (uses direct CLI if omitted).
     #[arg(long, alias = "ollama-url")]
     pub inga_url: Option<String>,
 
-    /// Carica una trascrizione .srt esistente evitando di rieseguire l'STT.
+    /// Load an existing .srt transcript and skip STT.
     #[arg(long, conflicts_with = "from_transcript")]
     pub from_srt: Option<PathBuf>,
 
-    /// Carica una trascrizione JSON completa (con WordTimestamp) salvata in precedenza.
+    /// Load a previously saved full JSON transcript (including WordTimestamp).
     #[arg(long)]
     pub from_transcript: Option<PathBuf>,
 
-    /// Salva la trascrizione JSON completa (inclusi i WordTimestamp) per riusi futuri.
+    /// Save the full JSON transcript (including WordTimestamp) for reuse.
     #[arg(long)]
     pub save_transcript: Option<PathBuf>,
 
-    /// Modello Vision locale per valutare le clip candidate (default: settings.inga_vision_model).
+    /// Local Vision model to score candidate B-roll clips (default: settings.inga_vision_model).
     #[arg(long)]
     pub vision_model: Option<String>,
 
-    /// Disabilita la verifica visiva locale delle clip B-roll.
+    /// Disable local Vision verification of B-roll clips.
     #[arg(long)]
     pub no_vision: bool,
 
-    /// Budget token di ragionamento per il Regista Pass 1 (0 disattiva --think on).
+    /// Reasoning token budget for Director Pass 1 (0 disables --think on).
     #[arg(long)]
     pub think_budget: Option<usize>,
 
-    /// Preset di montaggio ('standard' o 'youtube-punchy').
+    /// Editing preset ('standard' or 'youtube-punchy').
     #[arg(long, value_enum, default_value_t = StylePreset::Standard)]
     pub preset: StylePreset,
 
-    /// Densità dei momenti di arricchimento ('balanced' o 'rich' ~2x).
+    /// Enrichment beat density ('balanced' or 'rich' ~2x).
     #[arg(long, value_enum)]
     pub density: Option<CliDensity>,
 
-    /// Stile delle slide testuali ('quote' post-parlato o 'rsvp' parola-per-parola).
+    /// Text slide style ('quote' post-speech or 'rsvp' word-by-word).
     #[arg(long, value_enum)]
     pub slide_style: Option<CliSlideStyle>,
 
-    /// Attiva zoom punch-in alternato sullo speaker.
+    /// Enable alternating punch-in zoom on the speaker.
     #[arg(long, conflicts_with = "no_punch_in")]
     pub punch_in: bool,
 
-    /// Disattiva zoom punch-in sullo speaker.
+    /// Disable speaker punch-in zoom.
     #[arg(long)]
     pub no_punch_in: bool,
 
-    /// File audio di sottofondo musicale (con ducking automatico sotto la voce).
+    /// Background music audio file (with automatic voice ducking).
     #[arg(long)]
     pub bgm: Option<PathBuf>,
 
-    /// Volume base della musica di sottofondo in dB (default: -22.0).
+    /// Base volume for background music in dB (default: -22.0).
     #[arg(long, default_value_t = -22.0, allow_negative_numbers = true)]
     pub bgm_volume: f64,
 
-    /// Video sigla iniziale (inserito dopo eventuale hook e prima del video principale).
+    /// Intro video clip (inserted after optional hook and before main video).
     #[arg(long, conflicts_with = "no_intro")]
     pub intro: Option<PathBuf>,
 
-    /// Disabilita la sigla intro (anche se configurata in .env o nel piano).
+    /// Disable intro clip (even if configured in .env or edit plan).
     #[arg(long)]
     pub no_intro: bool,
 
-    /// Video sigla finale (aggiunto in coda al video principale).
+    /// Outro video clip (appended after the main video).
     #[arg(long, conflicts_with = "no_outro")]
     pub outro: Option<PathBuf>,
 
-    /// Disabilita la sigla outro (anche se configurata in .env o nel piano).
+    /// Disable outro clip (even if configured in .env or edit plan).
     #[arg(long)]
     pub no_outro: bool,
 
-    /// Estrae automaticamente un frammento significativo (2-4.5s) come Cold Open iniziale prima dell'intro.
+    /// Automatically extract an impactful 2-4.5s Cold Open clip before the intro.
     #[arg(long, conflicts_with = "no_hook")]
     pub hook: bool,
 
-    /// Disabilita il Cold Open (anche se presente nel piano).
+    /// Disable the Cold Open hook (even if present in the plan).
     #[arg(long)]
     pub no_hook: bool,
 
-    /// Intervallo manuale per il Cold Open iniziale (es. '71.8-75.3' o '1:11.8-1:15.3').
+    /// Manual time range for the Cold Open hook (e.g. '71.8-75.3' or '1:11.8-1:15.3').
     #[arg(long, conflicts_with = "no_hook")]
     pub hook_range: Option<String>,
 
-    /// Durata minima di ogni B-roll (secondi; default: 2.0 standard, 2.0 youtube-punchy).
+    /// Minimum B-roll duration (seconds; default: 2.0 standard, 2.0 youtube-punchy).
     #[arg(long)]
     pub min_broll: Option<f64>,
 
-    /// Durata massima di ogni B-roll (secondi; default: 3.2 standard, 3.5 youtube-punchy).
+    /// Maximum B-roll duration (seconds; default: 3.2 standard, 3.5 youtube-punchy).
     #[arg(long)]
     pub max_broll: Option<f64>,
 
-    /// Intervallo minimo tra due B-roll (secondi; default: 2.0 standard, 1.2 youtube-punchy).
+    /// Minimum gap between two B-roll cues (seconds; default: 2.0 standard, 1.2 youtube-punchy).
     #[arg(long)]
     pub min_gap: Option<f64>,
 
-    /// Numero fisso di clip per inserto video (se omesso usa ritmo adattivo 1-2 clip per ruolo).
+    /// Fixed number of clips per video cue (omit for adaptive 1-2 clips by role).
     #[arg(long)]
     pub broll_clips: Option<usize>,
 
-    /// Salva il piano di montaggio in JSON ed esci senza renderizzare.
+    /// Save the edit plan as JSON and exit without rendering.
     #[arg(long)]
     pub plan_only: Option<PathBuf>,
 
-    /// Renderizza direttamente a partire da un piano JSON salvato.
+    /// Render directly from a saved JSON edit plan.
     #[arg(long)]
     pub from_plan: Option<PathBuf>,
 
-    /// Mantieni la cartella temporanea di lavoro per ispezione.
+    /// Keep the temporary working directory for inspection.
     #[arg(long)]
     pub keep_temp: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct RenderArgs {
-    /// Percorso del piano JSON generato con --plan-only.
+    /// Path to the JSON edit plan generated with --plan-only.
     pub plan_json: PathBuf,
 
-    /// Percorso del video finale (default: <input_stem>_edited.mp4).
+    /// Path to the final video (default: <input_stem>_edited.mp4).
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
-    /// Forza l'attivazione dei sottotitoli sincronizzati.
+    /// Force-enable burned-in subtitles.
     #[arg(long, conflicts_with = "no_subtitles")]
     pub subtitles: bool,
 
-    /// Forza la disattivazione dei sottotitoli.
+    /// Force-disable burned-in subtitles.
     #[arg(long)]
     pub no_subtitles: bool,
 
-    /// Esporta anche il file .srt accanto al video finale.
+    /// Also export an .srt file next to the final video.
     #[arg(long)]
     pub export_srt: bool,
 
-    /// Escludi i B-roll dal piano durante il rendering.
+    /// Exclude B-roll cues from the plan during rendering.
     #[arg(long)]
     pub no_broll: bool,
 
-    /// Limita la durata massima di ogni B-roll/slide durante il rendering (secondi).
+    /// Cap maximum duration of each B-roll/slide during rendering (seconds).
     #[arg(long)]
     pub max_broll: Option<f64>,
 
-    /// Override preset stile ('standard' o 'youtube-punchy').
+    /// Override style preset ('standard' or 'youtube-punchy').
     #[arg(long, value_enum)]
     pub preset: Option<StylePreset>,
 
-    /// Override stile delle slide ('quote' o 'rsvp').
+    /// Override slide style ('quote' or 'rsvp').
     #[arg(long, value_enum)]
     pub slide_style: Option<CliSlideStyle>,
 
-    /// Forza zoom punch-in alternato sullo speaker.
+    /// Force-enable alternating speaker punch-in zoom.
     #[arg(long, conflicts_with = "no_punch_in")]
     pub punch_in: bool,
 
-    /// Disattiva zoom punch-in sullo speaker.
+    /// Disable speaker punch-in zoom.
     #[arg(long)]
     pub no_punch_in: bool,
 
-    /// File audio di sottofondo musicale (con ducking automatico sotto la voce).
+    /// Background music audio file (with automatic voice ducking).
     #[arg(long)]
     pub bgm: Option<PathBuf>,
 
-    /// Volume base della musica di sottofondo in dB.
+    /// Base volume for background music in dB.
     #[arg(long, allow_negative_numbers = true)]
     pub bgm_volume: Option<f64>,
 
-    /// Video sigla iniziale (inserito dopo eventuale hook e prima del video principale).
+    /// Intro video clip (inserted after optional hook and before main video).
     #[arg(long, conflicts_with = "no_intro")]
     pub intro: Option<PathBuf>,
 
-    /// Disabilita la sigla intro dal piano.
+    /// Disable intro clip from the plan.
     #[arg(long)]
     pub no_intro: bool,
 
-    /// Video sigla finale (aggiunto in coda al video principale).
+    /// Outro video clip (appended after the main video).
     #[arg(long, conflicts_with = "no_outro")]
     pub outro: Option<PathBuf>,
 
-    /// Disabilita la sigla outro dal piano.
+    /// Disable outro clip from the plan.
     #[arg(long)]
     pub no_outro: bool,
 
-    /// Estrae automaticamente un frammento significativo (2-4.5s) come Cold Open iniziale prima dell'intro.
+    /// Automatically extract an impactful 2-4.5s Cold Open clip before the intro.
     #[arg(long, conflicts_with = "no_hook")]
     pub hook: bool,
 
-    /// Disabilita il Cold Open dal piano.
+    /// Disable the Cold Open hook from the plan.
     #[arg(long)]
     pub no_hook: bool,
 
-    /// Intervallo manuale per il Cold Open iniziale (es. '71.8-75.3' o '1:11.8-1:15.3').
+    /// Manual time range for the Cold Open hook (e.g. '71.8-75.3' or '1:11.8-1:15.3').
     #[arg(long, conflicts_with = "no_hook")]
     pub hook_range: Option<String>,
 }
 
 #[derive(Args, Debug)]
 pub struct ResolveArgs {
-    /// Percorso del piano JSON generato con --plan-only.
+    /// Path to the JSON edit plan generated with --plan-only.
     pub plan_json: PathBuf,
 
-    /// Percorso del piano JSON aggiornato (default: sovrascrive plan_json).
+    /// Path to write the updated JSON plan (default: overwrites plan_json).
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
-    /// Cartella locale per le clip B-roll.
+    /// Local directory for personal B-roll clips.
     #[arg(long)]
     pub broll_dir: Option<PathBuf>,
 
-    /// Usa solo clip dalla cartella locale (ignora Pexels/Pixabay).
+    /// Use only clips from the local directory (skip Pexels/Pixabay).
     #[arg(long)]
     pub local_only: bool,
 
-    /// Preset stile per il limite massimo di clip nel ritmo adattivo.
+    /// Style preset for the maximum clip cap in adaptive pacing.
     #[arg(long, value_enum, default_value_t = StylePreset::Standard)]
     pub preset: StylePreset,
 
-    /// Numero fisso di clip per inserto video (se omesso usa ritmo adattivo 1-2 clip per ruolo).
+    /// Fixed number of clips per video cue (omit for adaptive 1-2 clips by role).
     #[arg(long)]
     pub broll_clips: Option<usize>,
 
-    /// Modello Vision locale per valutare le clip candidate.
+    /// Local Vision model to score candidate clips.
     #[arg(long)]
     pub vision_model: Option<String>,
 
-    /// Disabilita la verifica visiva locale delle clip B-roll.
+    /// Disable local Vision verification of B-roll clips.
     #[arg(long)]
     pub no_vision: bool,
 
-    /// Eseguibile Inga per il giudice Vision (default: tool/inga.exe o 'inga' nel PATH).
+    /// Inga executable path for the Vision judge (default: tool/inga.exe or 'inga' in PATH).
     #[arg(long)]
     pub inga_bin: Option<String>,
 }
@@ -561,7 +561,7 @@ fn resolve_render_style(
 fn print_broll_table(resolved: &[ResolvedBroll], missed: &[BrollCue]) {
     if !resolved.is_empty() {
         let mut table = Table::new();
-        table.load_preset(UTF8_FULL);
+        table.load_style(UTF8_FULL);
         table.set_header(vec!["Intervallo", "Concetto", "Sorgente", "File / Credit"]);
         for item in resolved {
             let interval_str = format!("{:.2}s - {:.2}s", item.cue.start, item.cue.end);
@@ -1296,7 +1296,7 @@ fn handle_resolve(args: ResolveArgs, settings: &Settings) -> Result<()> {
 
 fn handle_check(settings: &Settings) {
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL);
+    table.load_style(UTF8_FULL);
     table.set_header(vec!["Componente", "Stato", "Dettagli"]);
 
     match ensure_ffmpeg() {
@@ -1428,7 +1428,7 @@ pub fn print_startup_banner() {
         "  {} {} — {} ({}) | {}\n",
         "CutPilot".white().bold(),
         format!("v{}", env!("CARGO_PKG_VERSION")).bright_cyan().bold(),
-        "Editor Video AI Locale".dimmed(),
+        "Local AI Video Editor".dimmed(),
         "MIT".dimmed(),
         "https://github.com/matteobaccan/CutPilot".dimmed()
     );

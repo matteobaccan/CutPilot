@@ -20,7 +20,7 @@ pub enum ClipPacing {
     Fixed(usize),
 }
 
-/// Calcola il numero adattivo di clip per una cue B-roll video in base al ruolo editoriale e alla durata.
+/// Computes the adaptive number of clips for a video B-roll cue based on editorial role and duration.
 pub fn adaptive_target_clips_for_cue(cue: &BrollCue, max_clips: usize) -> usize {
     let dur = (cue.end - cue.start).max(0.1);
     let max_by_dur = ((dur / 1.2).floor() as usize).max(1);
@@ -214,7 +214,7 @@ impl BrollResolver {
         }
     }
 
-    /// Risolve tutte le cue usando il ritmo adattivo basato sul ruolo oppure un numero fisso di clip per cue.
+    /// Resolves all cues using either adaptive role-based pacing or a fixed number of clips per cue.
     pub fn resolve_all_with_pacing(
         &mut self,
         cues: &[BrollCue],

@@ -28,10 +28,10 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - name: Checkout sorgenti
+      - name: Checkout source
         uses: actions/checkout@v7
 
-      - name: Installa toolchain Rust 1.100
+      - name: Install Rust 1.100 toolchain
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100"
@@ -39,31 +39,34 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Installa FFmpeg (Linux)
+      - name: Install FFmpeg (Linux)
         if: matrix.platform == 'linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
-      - name: Installa FFmpeg (macOS)
+      - name: Install FFmpeg with libass (macOS)
         if: matrix.platform == 'macos'
-        run: brew install ffmpeg
+        run: |
+          brew install ffmpeg-full
+          echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
+          "$(brew --prefix ffmpeg-full)/bin/ffmpeg" -hide_banner -filters | grep -w ass
 
-      - name: Installa FFmpeg (Windows)
+      - name: Install FFmpeg (Windows)
         if: matrix.platform == 'windows'
         run: choco install ffmpeg -y --no-progress
 
-      - name: Esecuzione test
+      - name: Run tests
         run: cargo test
 
-      - name: Build e pacchetto release (Windows)
+      - name: Build and package release (Windows)
         if: matrix.platform == 'windows'
         shell: pwsh
         run: .\scripts\build.ps1 -SkipTests -Dist
 
-      - name: Build e pacchetto release (macOS / Linux)
+      - name: Build and package release (macOS / Linux)
         if: matrix.platform != 'windows'
         run: chmod +x scripts/build.sh && ./scripts/build.sh --skip-tests --dist
 
-      - name: Caricamento artefatto release
+      - name: Upload release artifact
         uses: actions/upload-artifact@v7
         with:
           name: cutpilot-${{ matrix.platform }}
@@ -76,13 +79,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Scaricamento artefatti compilati
+      - name: Download build artifacts
         uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Pubblicazione GitHub Release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}

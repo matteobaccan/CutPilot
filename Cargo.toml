@@ -8,8 +8,7 @@ version = "0.0.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/matteobaccan/CutPilot"
-homepage = "https://github.com/matteobaccan/CutPilot"
-description = "Editor video AI 100% locale in Rust per video parlati con FFmpeg e Inga (taglio silenzi, regista 2-pass, B-roll con Vision, slide duali e packaging YouTube)."
+description = "100% local AI talking-head video editor in Rust with FFmpeg and Inga (jump-cuts, 2-pass director, Vision B-roll, dual slides, and YouTube packaging)."
 
 [dependencies]
 anyhow = "1.0"

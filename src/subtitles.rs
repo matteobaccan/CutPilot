@@ -535,7 +535,7 @@ pub fn generate_srt_subtitles(
     generate_srt_subtitles_with_offset(transcript, output_path, max_words, 0.0)
 }
 
-/// Scrive un file SRT spostando tutti i timestamp in avanti di `time_offset_secs` (es. durata hook + intro).
+/// Writes an SRT file shifting all cue timestamps forward by `time_offset_secs` (e.g. hook + intro duration).
 pub fn generate_srt_subtitles_with_offset(
     transcript: &Transcript,
     output_path: &Path,
