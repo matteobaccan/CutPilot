@@ -1,0 +1,1418 @@
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use regex::Regex;
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::media::resolve_inga_bin;
+use crate::models::{BrollCue, CueKind, EditorialRole, SlideStyle, Transcript, WordTimestamp};
+use crate::planner::{
+    align_slide_cues_after_speech, extract_json_payload, parse_editorial_role, round3,
+    sync_rsvp_slides_to_transcript, PlanResult,
+};
+
+const DIRECTOR_SYSTEM_PROMPT: &str =
+    "Sei un regista video professionista. Rispondi esclusivamente con JSON valido conforme allo schema.";
+
+pub const BAN_RAW_QUERY_TOKENS: &[&str] = &[
+    "java",
+    "raspberry",
+    "python",
+    "apple",
+    "amazon",
+    "oracle",
+    "tomcat",
+    "jboss",
+    "raspbian",
+    "codemotion",
+    "novara",
+    "php",
+    "wordpress",
+    "linux",
+    "jdk",
+    "arm",
+    "ram",
+];
+
+const QUERY_FALLBACK_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "from", "into", "that", "this", "over", "under", "very", "more",
+    "mood", "scene", "shot", "video", "clip", "image", "close", "view", "person", "people", "in",
+    "on", "at", "to", "of", "by", "as", "is", "or", "an", "a",
+];
+
+const QUERY_FILLER_TOKENS: &[&str] = &[
+    "a", "an", "the", "with", "their", "that", "while", "showing", "looking", "pointing",
+    "front", "near", "down", "into", "on", "in", "at", "of", "to", "by", "is", "are", "its",
+    "very", "through", "from", "over", "under", "and", "for",
+];
+
+const BANNED_IMPACT_WORDS: &[&str] = &[
+    "grazie", "ciao", "benvenuti", "buongiorno", "buonasera", "andata", "esattamente", "allora",
+    "quindi", "ok", "si", "sì", "no", "una", "parola",
+];
+
+const CLOSING_GREETING_TOKENS: &[&str] = &[
+    "grazie",
+    "arrivederci",
+    "ciao",
+    "benvenuti",
+    "buongiorno",
+    "buonasera",
+    "presto",
+    "saluti",
+    "thanks",
+    "thank",
+    "bye",
+    "goodbye",
+    "welcome",
+];
+
+/// Validates that a StrongAnswer excerpt is a substantive statement rather than a question or greeting.
+pub fn is_valid_strong_answer(spoken_excerpt: &str, start: f64, video_duration: f64) -> bool {
+    let trimmed = spoken_excerpt.trim();
+    if trimmed.is_empty() || trimmed.ends_with('?') {
+        return false;
+    }
+    if video_duration > 40.0 && start < 15.0 {
+        return false;
+    }
+    let tokens: Vec<String> = trimmed
+        .split_whitespace()
+        .map(normalize_match_token)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() < 3 {
+        return false;
+    }
+    if CLOSING_GREETING_TOKENS.contains(&tokens[0].as_str()) {
+        return false;
+    }
+    if video_duration > 20.0
+        && start >= (video_duration - 10.0)
+        && tokens
+            .iter()
+            .any(|t| CLOSING_GREETING_TOKENS.contains(&t.as_str()))
+    {
+        return false;
+    }
+    true
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NumberedLine {
+    pub id: usize,
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NarrativeBeat {
+    pub start: f64,
+    pub end: f64,
+    pub spoken_excerpt: String,
+    pub role: EditorialRole,
+    pub emotion: String,
+    pub visual_idea: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DramaturgyAnalysis {
+    pub theme: String,
+    pub tone: String,
+    pub beats: Vec<NarrativeBeat>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoShotSpec {
+    pub beat_index: usize,
+    pub visual_brief: String,
+    pub queries: Vec<String>,
+}
+
+pub struct DirectorOptions<'a> {
+    pub inga_url: Option<&'a str>,
+    pub inga_bin: Option<&'a str>,
+    pub llm_model: &'a str,
+    pub think_budget: usize,
+    pub min_duration: f64,
+    pub max_duration: f64,
+    pub min_gap: f64,
+    pub max_broll_ratio: f64,
+    pub slide_style: SlideStyle,
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("://127.0.0.1")
+        || lower.contains("://localhost")
+        || lower.contains("://[::1]")
+}
+
+fn invoke_director_http(
+    prompt: &str,
+    schema: &Value,
+    inga_url: &str,
+    llm_model: &str,
+    think_budget: usize,
+    temp: f64,
+) -> Result<String> {
+    let endpoint = format!("{}/api/chat", inga_url.trim_end_matches('/'));
+    let mut payload = json!({
+        "model": llm_model,
+        "stream": false,
+        "think": think_budget > 0,
+        "format": schema,
+        "options": { "temperature": temp, "repeat_penalty": 1.15 },
+        "messages": [
+            { "role": "system", "content": DIRECTOR_SYSTEM_PROMPT },
+            { "role": "user", "content": prompt }
+        ]
+    });
+    if think_budget > 0 {
+        payload["options"]["thinking_budget"] = json!(think_budget);
+    }
+
+    let mut builder = Client::builder().timeout(Duration::from_secs(240));
+    if is_loopback_url(&endpoint) {
+        builder = builder.no_proxy();
+    }
+    let client = builder
+        .build()
+        .context("Errore creazione client HTTP per Regista Inga")?;
+
+    let resp = client.post(&endpoint).json(&payload).send().map_err(|err| {
+        if err.is_connect() {
+            anyhow::anyhow!(
+                "Impossibile connettersi a Inga su {}. Assicurati che `inga serve` sia avviato oppure ometti INGA_URL.",
+                inga_url
+            )
+        } else {
+            anyhow::anyhow!("Errore HTTP durante la chiamata al Regista Inga: {err}")
+        }
+    })?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().unwrap_or_default();
+        bail!("Inga server ha restituito HTTP {}: {}", status, text);
+    }
+
+    let body: Value = resp
+        .json()
+        .context("Risposta Inga non è un JSON valido")?;
+    let content = body
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .context("Risposta Regista Inga inattesa: campo message.content mancante")?;
+    Ok(content.to_string())
+}
+
+fn invoke_director_cli(
+    prompt: &str,
+    schema: &Value,
+    inga_bin: Option<&str>,
+    llm_model: &str,
+    think_budget: usize,
+    temp: f64,
+    max_tokens: usize,
+) -> Result<String> {
+    let bin_path = resolve_inga_bin(inga_bin)?;
+    let schema_str =
+        serde_json::to_string(schema).context("Errore serializzazione JSON Schema Regista")?;
+    let temp_str = format!("{temp:.2}");
+    let max_tok_str = max_tokens.to_string();
+    let budget_str = think_budget.to_string();
+    let ctx_str = if prompt.len() < 8000 { "4096" } else { "8192" };
+
+    let mut cmd = Command::new(&bin_path);
+    cmd.arg("run").arg(llm_model).args([
+        "--system",
+        DIRECTOR_SYSTEM_PROMPT,
+        "-p",
+        prompt,
+        "--json-schema",
+        &schema_str,
+        "--temp",
+        &temp_str,
+        "--repeat-penalty",
+        "1.15",
+        "-n",
+        &max_tok_str,
+        "--ctx",
+        ctx_str,
+    ]);
+
+    if think_budget > 0 {
+        cmd.args(["--think", "on", "--reasoning-budget", &budget_str]);
+    } else {
+        cmd.args(["--think", "off"]);
+    }
+
+    let output = cmd
+        .output()
+        .with_context(|| format!("Impossibile avviare {}", bin_path.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("inga run (Regista) ha fallito: {}", stderr.trim());
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "inga run (Regista) ha restituito output vuoto: {}",
+            stderr.trim()
+        );
+    }
+    Ok(stdout)
+}
+
+fn call_director_llm(
+    prompt: &str,
+    schema: &Value,
+    options: &DirectorOptions<'_>,
+    think_budget: usize,
+    temp: f64,
+    max_tokens: usize,
+) -> Result<Value> {
+    let raw = match options.inga_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) => {
+            invoke_director_http(prompt, schema, url, options.llm_model, think_budget, temp)?
+        }
+        None => invoke_director_cli(
+            prompt,
+            schema,
+            options.inga_bin,
+            options.llm_model,
+            think_budget,
+            temp,
+            max_tokens,
+        )?,
+    };
+    extract_json_payload(&raw)
+}
+
+pub fn build_numbered_lines(transcript: &Transcript) -> Vec<NumberedLine> {
+    let mut lines = Vec::new();
+    let mut cur_start: Option<f64> = None;
+    let mut cur_end = 0.0f64;
+    let mut cur_text = String::new();
+
+    for seg in &transcript.segments {
+        let text = seg.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(start) = cur_start {
+            let can_merge = (seg.start - cur_end) <= 1.0
+                && (seg.end - start) <= 10.0
+                && (cur_text.len() + 1 + text.len()) <= 180
+                && !cur_text.ends_with('.')
+                && !cur_text.ends_with('?')
+                && !cur_text.ends_with('!');
+            if can_merge {
+                cur_end = seg.end.max(cur_end);
+                cur_text.push(' ');
+                cur_text.push_str(text);
+                continue;
+            }
+            lines.push(NumberedLine {
+                id: lines.len(),
+                start: round3(start),
+                end: round3(cur_end),
+                text: cur_text.clone(),
+            });
+        }
+        cur_start = Some(seg.start);
+        cur_end = seg.end;
+        cur_text = text.to_string();
+    }
+
+    if let Some(start) = cur_start {
+        lines.push(NumberedLine {
+            id: lines.len(),
+            start: round3(start),
+            end: round3(cur_end),
+            text: cur_text,
+        });
+    }
+
+    lines
+}
+
+pub fn partition_into_acts(lines: &[NumberedLine], video_duration: f64) -> Vec<(usize, usize)> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let num_acts = if video_duration <= 90.0 {
+        1usize
+    } else {
+        ((video_duration / 70.0).round() as usize).clamp(2, 4)
+    };
+    let effective_acts = num_acts.min(lines.len());
+    if effective_acts <= 1 {
+        return vec![(0, lines.len() - 1)];
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start_idx = 0usize;
+    for act in 0..effective_acts {
+        let remaining_acts = effective_acts - act;
+        let remaining_lines = lines.len() - start_idx;
+        if act + 1 == effective_acts {
+            ranges.push((start_idx, lines.len() - 1));
+            break;
+        }
+
+        let cutoff_time = ((act + 1) as f64) * (video_duration / effective_acts as f64);
+        let max_end = lines.len() - remaining_acts;
+        let mut end_idx = start_idx;
+        for idx in start_idx..=max_end {
+            end_idx = idx;
+            if idx + 1 < lines.len() && lines[idx + 1].start >= cutoff_time {
+                break;
+            }
+        }
+        if end_idx >= start_idx && remaining_lines >= remaining_acts {
+            ranges.push((start_idx, end_idx));
+            start_idx = end_idx + 1;
+        }
+    }
+
+    if ranges.len() != effective_acts || ranges.iter().any(|(s, e)| s > e) {
+        let mut even = Vec::new();
+        let base = lines.len() / effective_acts;
+        let rem = lines.len() % effective_acts;
+        let mut cur = 0usize;
+        for act in 0..effective_acts {
+            let len = base + usize::from(act < rem);
+            if len > 0 {
+                even.push((cur, cur + len - 1));
+                cur += len;
+            }
+        }
+        return even;
+    }
+
+    ranges
+}
+
+pub fn pass1_act_schema(min_id: usize, max_id: usize) -> Value {
+    let hi = max_id.max(min_id);
+    json!({
+        "type": "object",
+        "properties": {
+            "theme": { "type": "string", "maxLength": 120 },
+            "tone": { "type": "string", "maxLength": 80 },
+            "video_scenes": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 2,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "line_id": { "type": "integer", "minimum": min_id, "maximum": hi },
+                        "role": { "type": "string", "enum": ["allusion", "emotion", "contrast"] },
+                        "emotion": { "type": "string", "maxLength": 36 },
+                        "visual_idea": { "type": "string", "maxLength": 150 }
+                    },
+                    "required": ["line_id", "role", "emotion", "visual_idea"],
+                    "additionalProperties": false
+                }
+            },
+            "strong_answer": {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "line_id": { "type": "integer", "minimum": min_id, "maximum": hi },
+                        "spoken_excerpt": { "type": "string", "maxLength": 160 },
+                        "emotion": { "type": "string", "maxLength": 36 }
+                    },
+                    "required": ["line_id", "spoken_excerpt", "emotion"],
+                    "additionalProperties": false
+                }
+            },
+            "impact_word": {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "line_id": { "type": "integer", "minimum": min_id, "maximum": hi },
+                        "word": { "type": "string", "maxLength": 24 },
+                        "emotion": { "type": "string", "maxLength": 36 }
+                    },
+                    "required": ["line_id", "word", "emotion"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["theme", "tone", "video_scenes", "strong_answer", "impact_word"],
+        "additionalProperties": false
+    })
+}
+
+pub fn pass2_video_shots_schema(num_video_beats: usize) -> Value {
+    let n = num_video_beats.max(1);
+    json!({
+        "type": "object",
+        "properties": {
+            "shots": {
+                "type": "array",
+                "minItems": n,
+                "maxItems": n,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "beat_index": { "type": "integer", "minimum": 0, "maximum": n.saturating_sub(1) },
+                        "visual_brief": { "type": "string", "maxLength": 180 },
+                        "queries": {
+                            "type": "array",
+                            "minItems": 2,
+                            "maxItems": 3,
+                            "items": { "type": "string", "maxLength": 60 }
+                        }
+                    },
+                    "required": ["beat_index", "visual_brief", "queries"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["shots"],
+        "additionalProperties": false
+    })
+}
+
+fn build_act_pass1_prompt(
+    act_num: usize,
+    total_acts: usize,
+    act_lines: &[NumberedLine],
+    lang: &str,
+) -> String {
+    let min_id = act_lines.first().map(|l| l.id).unwrap_or(0);
+    let max_id = act_lines.last().map(|l| l.id).unwrap_or(min_id);
+    let lines_text: String = act_lines
+        .iter()
+        .map(|l| format!("[L{}] {}", l.id, l.text))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let opening_hint = if act_num == 1 && act_lines.len() > 2 {
+        format!("(evita i saluti iniziali come L{min_id} se possibile)")
+    } else {
+        String::new()
+    };
+    let closing_hint = if act_num == total_acts && act_lines.len() > 2 {
+        format!("(ignora saluti/ringraziamenti finali come L{max_id})")
+    } else {
+        String::new()
+    };
+    let scene_hints = [opening_hint.as_str(), closing_hint.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    format!(
+        "Sei un regista YouTube di altissima qualità. Analizza questo segmento (Atto {act_num} di {total_acts}, lingua '{lang}').\n\
+         Il tuo compito NON è illustrare letteralmente i sostantivi tecnici, ma tradurre il SOTTOTESTO in emozioni, allusioni visive, contrasti e risposte forti.\n\n\
+         Compila il JSON scegliendo gli ID riga ESATTI tra {min_id} e {max_id}:\n\
+         1) `video_scenes` (1-2 scene {scene_hints}):\n\
+            - Scegli righe in cui lo speaker spiega un concetto concreto (evita brevi domande dell'intervistatore e saluti).\n\
+            - `visual_idea`: metafora visiva sobria, realistica e filmabile in stock video, coerente con il tono e il tema del parlato \
+              (es. lavoro al banco, ingranaggi di precisione, flussi di dati o traffico, grafici/indicatori, contrasto di scala tra strumento compatto e grande infrastruttura). \
+              VIETATO usare nomi di marchi, software, linguaggi o città. \
+              VIETATO inventare giochi di parole letterali o scene bizzarre/surreali sconnesse dal contesto (es. MAI trasformare 'macchina' in automobili, camion dei pompieri o auto in fiamme, né cibo o rovine abbandonate se il parlato è tecnico e pacato). \
+              Varietà visiva: evita di ripetere lo stesso cliché (es. 'persona in una stanza deserta/vuota') in più scene.\n\
+            - `emotion`: atmosfera emotiva reale (es. 'tensione', 'curiosità', 'precisione', 'fatica', 'chiarezza', 'slancio'), MAI ripetere 'allusion'/'emotion'/'contrast'.\n\
+         2) `strong_answer` (0-1 elemento — SLIDE BIANCA parola-per-parola {closing_hint}):\n\
+            - Usalo SOLO se una riga in questo Atto contiene una frase completa di almeno 3 parole che esprima una risposta decisa a una domanda, un verdetto netto o una conclusione sostanziale dello speaker.\n\
+            - MAI su domande che finiscono con '?', MAI su saluti o ringraziamenti ('Grazie', 'Ciao', 'Arrivederci', 'A presto').\n\
+            - `spoken_excerpt`: copia le parole ESATTE pronunciate in quella riga `[L{{line_id}}]`.\n\
+         3) `impact_word` (0-1 elemento — SLIDE SCURA ad alto impatto):\n\
+            - SOLO se una riga contiene 1 parola forte di svolta drammatica pronunciata proprio lì (es. problema, limiti, produzione).\n\
+            - Nel campo `word` metti SOLO quella 1 singola parola, MAI saluti come 'grazie' o frasi lunghe.\n\n\
+         Righe dell'Atto {act_num}:\n{lines_text}"
+    )
+}
+
+fn build_pass2_prompt(analysis: &DramaturgyAnalysis, video_beats: &[(usize, &NarrativeBeat)]) -> String {
+    let items: Vec<Value> = video_beats
+        .iter()
+        .map(|(beat_idx, b)| {
+            json!({
+                "beat_index": beat_idx,
+                "start": b.start,
+                "end": b.end,
+                "role": b.role,
+                "emotion": b.emotion,
+                "spoken_excerpt": b.spoken_excerpt,
+                "visual_idea": b.visual_idea
+            })
+        })
+        .collect();
+    let payload = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into());
+
+    format!(
+        "Sei un direttore della fotografia. Tema: {} | Tono: {}.\n\
+         Per CIASCUNO dei {} beat video qui sotto (`beat_index` da 0 a {}), genera:\n\
+         - `visual_brief`: 1 frase visiva CONCRETA in INGLESE (soggetto fisico + atmosfera) per la giuria Vision.\n\
+         - `queries`: 3 query IN INGLESE per Pixabay video. Ogni query DEVE essere composta da **2 a 4 semplici parole chiave inglesi** \
+           (NON frasi complete! Massimo 4 parole, senza articoli né congiunzioni).\n\
+         Regole obbligatorie:\n\
+         - Traduci termini tecnici ambigui italiani come 'macchina' in 'computer', 'server', 'hardware' o 'workstation' (MAI 'car', 'fire engine', 'coffee machine', 'vehicle').\n\
+         - Genera query Pixabay con soggetti visivi concreti e inequivocabili (es. 'server rack lights', 'precision clockwork gears', 'minimalist workspace laptop', 'data analytics screen'), evitando formule vaghe come 'small machine' o 'empty room' che riportano elettrodomestici o rovine.\n\
+         - VIETATO usare nomi di linguaggi di programmazione, software, marchi o città.\n\
+         Non saltare nessun `beat_index`. Rispondi SOLO con JSON schema `shots`.\n\n\
+         Beat video:\n{payload}",
+        analysis.theme,
+        analysis.tone,
+        video_beats.len(),
+        video_beats.len().saturating_sub(1)
+    )
+}
+
+fn normalize_match_token(raw: &str) -> String {
+    raw.to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+pub fn align_text_to_words(
+    transcript: &Transcript,
+    target_text: &str,
+    hint_start: f64,
+    max_duration: f64,
+) -> Option<(f64, f64, String)> {
+    let all_words: Vec<&WordTimestamp> = transcript
+        .segments
+        .iter()
+        .flat_map(|s| s.words.iter())
+        .filter(|w| !w.word.trim().is_empty())
+        .collect();
+    if all_words.is_empty() {
+        return None;
+    }
+
+    let mut target_tokens: Vec<String> = target_text
+        .split_whitespace()
+        .map(normalize_match_token)
+        .filter(|t| t.chars().count() >= 3)
+        .take(6)
+        .collect();
+    if target_tokens.is_empty() {
+        target_tokens = target_text
+            .split_whitespace()
+            .map(normalize_match_token)
+            .filter(|t| !t.is_empty())
+            .take(4)
+            .collect();
+    }
+    if target_tokens.is_empty() {
+        return None;
+    }
+
+    let word_norms: Vec<String> = all_words
+        .iter()
+        .map(|w| normalize_match_token(&w.word))
+        .collect();
+
+    if target_tokens.len() == 1 {
+        let needle = &target_tokens[0];
+        let mut best: Option<(i64, usize)> = None;
+        for (i, wn) in word_norms.iter().enumerate() {
+            let exact = wn == needle;
+            let prefix = !exact
+                && wn.chars().count() >= 4
+                && needle.chars().count() >= 4
+                && (wn.starts_with(needle.as_str()) || needle.starts_with(wn.as_str()));
+            if !exact && !prefix {
+                continue;
+            }
+            let dist_ms = ((all_words[i].start - hint_start).abs() * 1000.0).round() as i64;
+            let score = (if exact { 200_000 } else { 100_000 }) - dist_ms;
+            if best.map(|(bs, _)| score > bs).unwrap_or(true) {
+                best = Some((score, i));
+            }
+        }
+        let (_, idx) = best?;
+        let s = round3(all_words[idx].start.max(0.0));
+        let e = round3((s + max_duration.min(1.5)).max(all_words[idx].end));
+        return Some((s, e, all_words[idx].word.trim().to_string()));
+    }
+
+    let mut best_span: Option<(i64, usize, usize)> = None;
+    for i in 0..all_words.len() {
+        let first_match = target_tokens[..target_tokens.len().min(3)]
+            .iter()
+            .any(|t| !word_norms[i].is_empty() && word_norms[i] == *t);
+        if !first_match {
+            continue;
+        }
+
+        let start_t = all_words[i].start;
+        let mut matched_targets: HashSet<usize> = HashSet::new();
+        let mut last_match_j = i;
+
+        for j in i..all_words.len().min(i + 18) {
+            if all_words[j].end - start_t > max_duration + 0.4 {
+                break;
+            }
+            let wn = &word_norms[j];
+            if let Some(t_idx) = target_tokens.iter().position(|t| *t == *wn) {
+                if matched_targets.insert(t_idx) {
+                    last_match_j = j;
+                }
+            }
+        }
+
+        if matched_targets.len() < 2 {
+            continue;
+        }
+
+        let mut end_j = last_match_j;
+        let mut punct_end: Option<usize> = None;
+        for j in (last_match_j + 1)..all_words.len().min(i + 18) {
+            if all_words[j].end - start_t > max_duration {
+                break;
+            }
+            let raw = all_words[j].word.trim();
+            if let Some(prev_gap) = all_words.get(j).map(|w| w.start - all_words[j - 1].end) {
+                if prev_gap > 0.65 {
+                    break;
+                }
+            }
+            end_j = j;
+            if raw.ends_with('.') || raw.ends_with('!') || raw.ends_with(',') {
+                punct_end = Some(j);
+                if raw.ends_with('.') || raw.ends_with('!') {
+                    break;
+                }
+            }
+        }
+        if let Some(pe) = punct_end {
+            end_j = pe;
+        } else if all_words[end_j].end - start_t > max_duration {
+            end_j = last_match_j;
+        }
+
+        let dist_ms = ((start_t - hint_start).abs() * 1000.0).round() as i64;
+        let score = (matched_targets.len() as i64) * 100_000 - dist_ms;
+        if best_span.map(|(bs, _, _)| score > bs).unwrap_or(true) {
+            best_span = Some((score, i, end_j));
+        }
+    }
+
+    let (_, s_idx, e_idx) = best_span?;
+    let mut s_word_idx = s_idx;
+    // Include short leading spoken filler (e.g. "Allora," or "È") if target_text began with it.
+    if s_word_idx > 0 && target_text.trim().to_lowercase().starts_with(&word_norms[s_word_idx - 1])
+    {
+        if all_words[e_idx].end - all_words[s_word_idx - 1].start <= max_duration {
+            s_word_idx -= 1;
+        }
+    }
+
+    let start = round3(all_words[s_word_idx].start.max(0.0));
+    let mut end = round3(all_words[e_idx].end.min(start + max_duration));
+    if end <= start + 0.4 {
+        end = round3(start + 1.0);
+    }
+    let phrase = all_words[s_word_idx..=e_idx]
+        .iter()
+        .map(|w| w.word.trim())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    Some((start, end, phrase))
+}
+
+pub fn clean_impact_word(raw_word: &str, spoken_excerpt: &str) -> Option<String> {
+    if spoken_excerpt.trim().ends_with('?') {
+        return None;
+    }
+
+    let trimmed = raw_word.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let quote_re =
+        Regex::new(r#"(?:^|\s)['"“«]([A-Za-zÀ-ÖØ-öø-ÿ0-9.,!?\- ]{1,32})['"”»](?:\s|$|[.,!?])"#)
+            .expect("valid regex");
+    let candidate_owned = if let Some(caps) = quote_re.captures(trimmed) {
+        caps[1].trim().to_string()
+    } else {
+        let mut s = trimmed.to_string();
+        for prefix in [
+            "una parola nera",
+            "parola nera",
+            "una parola",
+            "parola",
+            "slide scura",
+            "slide",
+        ] {
+            let lower = s.to_ascii_lowercase();
+            if lower.starts_with(prefix) {
+                s = s[prefix.len()..].trim().to_string();
+                break;
+            }
+        }
+        s
+    };
+
+    let words: Vec<String> = candidate_owned
+        .split_whitespace()
+        .take(2)
+        .map(|w| {
+            w.trim_matches(|c: char| matches!(c, '\'' | '"' | '“' | '”' | '«' | '»' | ':' | ';'))
+                .to_string()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+
+    let all_banned = words.iter().all(|w| {
+        let norm = w
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+        norm.is_empty() || BANNED_IMPACT_WORDS.contains(&norm.as_str())
+    });
+    if all_banned {
+        return None;
+    }
+
+    let first_norm = words[0]
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase();
+    if BANNED_IMPACT_WORDS.contains(&first_norm.as_str()) {
+        return None;
+    }
+
+    Some(words.join(" "))
+}
+
+pub fn curate_dramaturgy_beats(
+    mut beats: Vec<NarrativeBeat>,
+    video_duration: f64,
+    min_gap: f64,
+) -> Vec<NarrativeBeat> {
+    if beats.is_empty() || video_duration <= 0.0 {
+        return Vec::new();
+    }
+
+    beats.sort_by(|a, b| a.start.total_cmp(&b.start));
+
+    let role_priority = |r: EditorialRole| -> u8 {
+        match r {
+            EditorialRole::StrongAnswer => 3,
+            EditorialRole::ImpactWord => 2,
+            _ => 1,
+        }
+    };
+
+    let mut prelim: Vec<NarrativeBeat> = Vec::new();
+
+    for mut b in beats {
+        b.start = round3(b.start.clamp(0.0, video_duration));
+        b.end = round3(b.end.clamp(0.0, video_duration));
+        if b.end <= b.start {
+            continue;
+        }
+        if b.role == EditorialRole::StrongAnswer
+            && !is_valid_strong_answer(&b.spoken_excerpt, b.start, video_duration)
+        {
+            continue;
+        }
+        if b.role == EditorialRole::ImpactWord {
+            let Some(clean_w) = clean_impact_word(&b.visual_idea, &b.spoken_excerpt) else {
+                continue;
+            };
+            b.visual_idea = clean_w;
+        }
+
+        if let Some(prev) = prelim.last() {
+            if b.start < prev.end + min_gap {
+                if role_priority(b.role) > role_priority(prev.role) {
+                    prelim.pop();
+                    prelim.push(b);
+                }
+                continue;
+            }
+        }
+        prelim.push(b);
+    }
+
+    let act1_cutoff = video_duration * 0.30;
+
+    let strong_indices: Vec<usize> = prelim
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.role == EditorialRole::StrongAnswer)
+        .map(|(i, _)| i)
+        .collect();
+    let mut keep_strong: HashSet<usize> = HashSet::new();
+    for &idx in strong_indices
+        .iter()
+        .rev()
+        .filter(|&&i| prelim[i].start >= act1_cutoff)
+        .chain(
+            strong_indices
+                .iter()
+                .rev()
+                .filter(|&&i| prelim[i].start < act1_cutoff),
+        )
+        .take(3)
+    {
+        keep_strong.insert(idx);
+    }
+
+    let impact_indices: Vec<usize> = prelim
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.role == EditorialRole::ImpactWord)
+        .map(|(i, _)| i)
+        .collect();
+    let mut keep_impact: HashSet<usize> = HashSet::new();
+    for &idx in impact_indices
+        .iter()
+        .rev()
+        .filter(|&&i| prelim[i].start >= act1_cutoff)
+        .chain(
+            impact_indices
+                .iter()
+                .rev()
+                .filter(|&&i| prelim[i].start < act1_cutoff),
+        )
+        .take(2)
+    {
+        keep_impact.insert(idx);
+    }
+
+    prelim
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, b)| match b.role {
+            EditorialRole::StrongAnswer => keep_strong.contains(idx),
+            EditorialRole::ImpactWord => keep_impact.contains(idx),
+            _ => true,
+        })
+        .map(|(_, b)| b)
+        .collect()
+}
+
+fn sanitize_director_queries(cues: &mut [BrollCue]) {
+    for cue in cues.iter_mut() {
+        if cue.kind != CueKind::Video {
+            continue;
+        }
+        let mut clean: Vec<String> = Vec::new();
+        for q in &cue.queries {
+            let kept_tokens: Vec<String> = q
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| t.len() >= 2)
+                .filter(|t| !BAN_RAW_QUERY_TOKENS.contains(&t.as_str()))
+                .filter(|t| !QUERY_FILLER_TOKENS.contains(&t.as_str()))
+                .take(4)
+                .collect();
+            if kept_tokens.len() >= 2 {
+                let norm = kept_tokens.join(" ");
+                if !clean.iter().any(|existing| existing.eq_ignore_ascii_case(&norm)) {
+                    clean.push(norm);
+                }
+            }
+        }
+
+        if clean.is_empty() {
+            let source_text = if !cue.visual_brief.trim().is_empty() {
+                cue.visual_brief.as_str()
+            } else {
+                cue.concept.as_str()
+            };
+            let words: Vec<String> = source_text
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| t.len() >= 3)
+                .filter(|t| !BAN_RAW_QUERY_TOKENS.contains(&t.as_str()))
+                .filter(|t| !QUERY_FALLBACK_STOPWORDS.contains(&t.as_str()))
+                .filter(|t| !QUERY_FILLER_TOKENS.contains(&t.as_str()))
+                .collect();
+            for chunk in words.chunks(3) {
+                if chunk.len() >= 2 && clean.len() < 3 {
+                    clean.push(chunk.join(" "));
+                }
+            }
+            if clean.is_empty() && !words.is_empty() {
+                clean.push(words.into_iter().take(3).collect::<Vec<_>>().join(" "));
+            }
+        }
+        cue.queries = clean;
+    }
+}
+
+pub fn analyze_dramaturgy(
+    transcript: &Transcript,
+    video_duration: f64,
+    options: &DirectorOptions<'_>,
+) -> Result<DramaturgyAnalysis> {
+    let all_lines = build_numbered_lines(transcript);
+    let act_ranges = partition_into_acts(&all_lines, video_duration);
+    if act_ranges.is_empty() {
+        bail!("Trascrizione priva di righe analizzabili.");
+    }
+
+    let lang = {
+        let l = transcript.language.trim();
+        if l.is_empty() {
+            "della trascrizione"
+        } else {
+            l
+        }
+    };
+    let total_acts = act_ranges.len();
+
+    let mut themes = Vec::new();
+    let mut tones = Vec::new();
+    let mut raw_beats = Vec::new();
+
+    for (act_idx, &(lo, hi)) in act_ranges.iter().enumerate() {
+        let act_lines = &all_lines[lo..=hi];
+        let min_id = act_lines.first().map(|l| l.id).unwrap_or(0);
+        let max_id = act_lines.last().map(|l| l.id).unwrap_or(min_id);
+        let schema = pass1_act_schema(min_id, max_id);
+        let prompt = build_act_pass1_prompt(act_idx + 1, total_acts, act_lines, lang);
+        println!(
+            "    [Atto {}/{}] Analisi righe L{}..L{} ({:.1}s-{:.1}s)...",
+            act_idx + 1,
+            total_acts,
+            min_id,
+            max_id,
+            act_lines.first().map(|l| l.start).unwrap_or(0.0),
+            act_lines.last().map(|l| l.end).unwrap_or(video_duration)
+        );
+        let _ = std::io::stdout().flush();
+
+        let val = call_director_llm(&prompt, &schema, options, options.think_budget, 0.45, 1024)?;
+        if let Some(t) = val.get("theme").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            if !themes.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
+                themes.push(t.to_string());
+            }
+        }
+        if let Some(tn) = val.get("tone").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            if !tones.iter().any(|x: &String| x.eq_ignore_ascii_case(tn)) {
+                tones.push(tn.to_string());
+            }
+        }
+
+        let resolve_line = |line_id: usize| -> &NumberedLine {
+            let clamped = line_id.clamp(min_id, max_id);
+            all_lines.get(clamped).unwrap_or(&act_lines[0])
+        };
+
+        if let Some(arr) = val.get("video_scenes").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(obj) = item.as_object() else { continue; };
+                let Some(lid) = obj.get("line_id").and_then(|v| v.as_u64()) else { continue; };
+                let line = resolve_line(lid as usize);
+                let parsed_role = parse_editorial_role(obj.get("role").and_then(|v| v.as_str()));
+                let role = match parsed_role {
+                    EditorialRole::Allusion | EditorialRole::Emotion | EditorialRole::Contrast => parsed_role,
+                    _ => EditorialRole::Allusion,
+                };
+                let visual_idea = obj
+                    .get("visual_idea")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if visual_idea.is_empty() {
+                    continue;
+                }
+                raw_beats.push(NarrativeBeat {
+                    start: line.start,
+                    end: line.end,
+                    spoken_excerpt: line.text.clone(),
+                    role,
+                    emotion: obj
+                        .get("emotion")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("focus")
+                        .trim()
+                        .to_string(),
+                    visual_idea,
+                });
+            }
+        }
+
+        if let Some(arr) = val.get("strong_answer").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(obj) = item.as_object() else { continue; };
+                let Some(lid) = obj.get("line_id").and_then(|v| v.as_u64()) else { continue; };
+                let line = resolve_line(lid as usize);
+                let llm_excerpt = obj
+                    .get("spoken_excerpt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let target_phrase = if llm_excerpt.is_empty() {
+                    line.text.clone()
+                } else {
+                    llm_excerpt
+                };
+                let (s, e, aligned_text) = align_text_to_words(
+                    transcript,
+                    &target_phrase,
+                    line.start,
+                    options.max_duration.max(3.6),
+                )
+                .unwrap_or((line.start, line.end, line.text.clone()));
+
+                raw_beats.push(NarrativeBeat {
+                    start: s,
+                    end: e,
+                    spoken_excerpt: aligned_text.clone(),
+                    role: EditorialRole::StrongAnswer,
+                    emotion: obj
+                        .get("emotion")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("chiarezza")
+                        .trim()
+                        .to_string(),
+                    visual_idea: aligned_text,
+                });
+            }
+        }
+
+        if let Some(arr) = val.get("impact_word").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(obj) = item.as_object() else { continue; };
+                let Some(lid) = obj.get("line_id").and_then(|v| v.as_u64()) else { continue; };
+                let line = resolve_line(lid as usize);
+                let raw_word = obj
+                    .get("word")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let Some(clean_word) = clean_impact_word(raw_word, &line.text) else {
+                    continue;
+                };
+                let (s, e, matched_excerpt) =
+                    align_text_to_words(transcript, &clean_word, line.start, 1.35)
+                        .map(|(ws, _, mw)| {
+                            let ws_end = round3((ws + 1.25).min(video_duration));
+                            (ws, ws_end, mw)
+                        })
+                        .unwrap_or((
+                            line.start,
+                            round3((line.start + 1.25).min(video_duration)),
+                            line.text.clone(),
+                        ));
+
+                raw_beats.push(NarrativeBeat {
+                    start: s,
+                    end: e,
+                    spoken_excerpt: matched_excerpt,
+                    role: EditorialRole::ImpactWord,
+                    emotion: obj
+                        .get("emotion")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("svolta")
+                        .trim()
+                        .to_string(),
+                    visual_idea: clean_word,
+                });
+            }
+        }
+    }
+
+    let raw_count = raw_beats.len();
+    let beats = curate_dramaturgy_beats(raw_beats, video_duration, options.min_gap);
+    println!("    Beat grezzi: {raw_count} -> beat curati: {}", beats.len());
+    if beats.is_empty() {
+        bail!("Il Regista (Pass 1) non ha prodotto beat narrativi validi.");
+    }
+
+    Ok(DramaturgyAnalysis {
+        theme: themes.join(" | "),
+        tone: tones.into_iter().next().unwrap_or_else(|| "Professionale".to_string()),
+        beats,
+    })
+}
+
+pub fn design_video_shots(
+    analysis: &DramaturgyAnalysis,
+    video_beats: &[(usize, &NarrativeBeat)],
+    options: &DirectorOptions<'_>,
+) -> Result<Vec<VideoShotSpec>> {
+    if video_beats.is_empty() {
+        return Ok(Vec::new());
+    }
+    let schema = pass2_video_shots_schema(video_beats.len());
+    let prompt = build_pass2_prompt(analysis, video_beats);
+    let val = call_director_llm(prompt.as_str(), &schema, options, 0, 0.35, 1536)?;
+    let arr = val
+        .get("shots")
+        .and_then(|s| s.as_array())
+        .context("Il Regista (Pass 2) non contiene una lista 'shots'.")?;
+
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(idx_u64) = obj.get("beat_index").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let beat_index = idx_u64 as usize;
+        let visual_brief = obj
+            .get("visual_brief")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let queries = obj
+            .get("queries")
+            .and_then(|v| v.as_array())
+            .map(|q_arr| {
+                q_arr
+                    .iter()
+                    .filter_map(|q| q.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        out.push(VideoShotSpec {
+            beat_index,
+            visual_brief,
+            queries,
+        });
+    }
+    Ok(out)
+}
+
+fn clamp_cue_span(start: f64, end: f64, min_dur: f64, max_dur: f64, video_duration: f64) -> (f64, f64) {
+    let mut s = start.clamp(0.0, video_duration);
+    let mut e = end.clamp(0.0, video_duration);
+    if e <= s {
+        e = (s + min_dur).min(video_duration);
+    }
+    let dur = e - s;
+    if dur > max_dur {
+        e = (s + max_dur).min(video_duration);
+    } else if dur < min_dur {
+        let missing = min_dur - dur;
+        let expand_left = s.min(missing * 0.5);
+        s -= expand_left;
+        let rem = missing - expand_left;
+        e = (e + rem).min(video_duration);
+        if (e - s) < min_dur && s > 0.0 {
+            s = (s - (min_dur - (e - s))).max(0.0);
+        }
+    }
+    (round3(s), round3(e))
+}
+
+pub fn direct_edit_plan(
+    transcript: &Transcript,
+    video_duration: f64,
+    options: &DirectorOptions<'_>,
+) -> Result<PlanResult> {
+    if transcript.segments.is_empty() || transcript.full_text().is_empty() {
+        return Ok(PlanResult {
+            cues: Vec::new(),
+            topic_tags: Vec::new(),
+        });
+    }
+
+    println!("  [Regista Pass 1] Analisi drammaturgica per atti (emozioni, allusioni, risposte forti)...");
+    let _ = std::io::stdout().flush();
+    let analysis = analyze_dramaturgy(transcript, video_duration, options)?;
+    println!(
+        "    Tema: {} | Tono: {} ({} beat curati)",
+        analysis.theme,
+        analysis.tone,
+        analysis.beats.len()
+    );
+    for b in &analysis.beats {
+        println!(
+            "    [{:.1}s-{:.1}s] {:?} ({}): {}",
+            b.start, b.end, b.role, b.emotion, b.visual_idea
+        );
+    }
+    let _ = std::io::stdout().flush();
+
+    let mut indexed_video_beats: Vec<(usize, &NarrativeBeat)> = Vec::new();
+    for beat in &analysis.beats {
+        if !matches!(beat.role, EditorialRole::StrongAnswer | EditorialRole::ImpactWord) {
+            let v_idx = indexed_video_beats.len();
+            indexed_video_beats.push((v_idx, beat));
+        }
+    }
+
+    println!(
+        "  [Regista Pass 2] Progettazione shot list video ({} scene)...",
+        indexed_video_beats.len()
+    );
+    let _ = std::io::stdout().flush();
+    let shots = design_video_shots(&analysis, &indexed_video_beats, options)?;
+    let shot_map: HashMap<usize, VideoShotSpec> = shots
+        .into_iter()
+        .map(|s| (s.beat_index, s))
+        .collect();
+
+    let mut cues: Vec<BrollCue> = Vec::new();
+    let mut next_video_idx = 0usize;
+
+    for beat in &analysis.beats {
+        if matches!(beat.role, EditorialRole::StrongAnswer | EditorialRole::ImpactWord) {
+            let (min_d, max_d) = if beat.role == EditorialRole::ImpactWord {
+                (1.0, 1.5)
+            } else {
+                (options.min_duration.min(2.0), options.max_duration.max(4.0))
+            };
+            let (s, e) = clamp_cue_span(beat.start, beat.end, min_d, max_d, video_duration);
+            let slide_text = if beat.role == EditorialRole::ImpactWord {
+                let raw = if !beat.visual_idea.trim().is_empty() {
+                    beat.visual_idea.as_str()
+                } else {
+                    beat.spoken_excerpt.as_str()
+                };
+                raw.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+            } else if !beat.spoken_excerpt.trim().is_empty() {
+                beat.spoken_excerpt.clone()
+            } else {
+                beat.visual_idea.clone()
+            };
+            cues.push(BrollCue {
+                start: s,
+                end: e,
+                kind: CueKind::Slide,
+                role: beat.role,
+                spoken_excerpt: beat.spoken_excerpt.clone(),
+                emotion: beat.emotion.clone(),
+                visual_brief: String::new(),
+                slide_text: Some(slide_text),
+                concept: beat.visual_idea.clone(),
+                queries: Vec::new(),
+                keywords: vec![beat.emotion.clone()],
+                reason: format!("{:?}: {}", beat.role, beat.emotion),
+            });
+        } else {
+            let spec = shot_map.get(&next_video_idx);
+            next_video_idx += 1;
+            let (s, e) = clamp_cue_span(
+                beat.start,
+                beat.end,
+                options.min_duration,
+                options.max_duration,
+                video_duration,
+            );
+            let visual_brief = spec
+                .map(|sp| sp.visual_brief.clone())
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| beat.visual_idea.clone());
+            let mut queries = spec.map(|sp| sp.queries.clone()).unwrap_or_default();
+            if queries.is_empty() && !visual_brief.is_empty() {
+                queries.push(visual_brief.clone());
+            }
+            let concept = beat
+                .visual_idea
+                .split_whitespace()
+                .take(6)
+                .collect::<Vec<_>>()
+                .join(" ");
+            cues.push(BrollCue {
+                start: s,
+                end: e,
+                kind: CueKind::Video,
+                role: beat.role,
+                spoken_excerpt: beat.spoken_excerpt.clone(),
+                emotion: beat.emotion.clone(),
+                visual_brief,
+                slide_text: None,
+                concept,
+                queries,
+                keywords: vec![beat.emotion.clone()],
+                reason: format!("{:?}: {}", beat.role, beat.spoken_excerpt),
+            });
+        }
+    }
+
+    cues.sort_by(|a, b| a.start.total_cmp(&b.start));
+
+    let max_total = video_duration * options.max_broll_ratio;
+    let mut total_dur = 0.0;
+    let mut filtered = Vec::new();
+    for cue in cues {
+        if let Some(prev) = filtered.last() {
+            let prev_c: &BrollCue = prev;
+            if cue.start < prev_c.end + (options.min_gap * 0.5).min(1.0) {
+                continue;
+            }
+        }
+        let d = cue.end - cue.start;
+        if total_dur + d > max_total + 1e-6 {
+            continue;
+        }
+        total_dur += d;
+        filtered.push(cue);
+    }
+
+    match options.slide_style {
+        SlideStyle::Rsvp => {
+            sync_rsvp_slides_to_transcript(&mut filtered, transcript, options.max_duration);
+            filtered.retain(|c| {
+                c.role != EditorialRole::StrongAnswer
+                    || is_valid_strong_answer(
+                        c.slide_text.as_deref().unwrap_or(&c.spoken_excerpt),
+                        c.start,
+                        video_duration,
+                    )
+            });
+        }
+        SlideStyle::Quote => {
+            align_slide_cues_after_speech(
+                &mut filtered,
+                transcript,
+                video_duration,
+                options.min_duration,
+                options.max_duration,
+                options.min_gap,
+            );
+        }
+    }
+
+    sanitize_director_queries(&mut filtered);
+
+    for cue in filtered.iter().filter(|c| c.kind == CueKind::Video) {
+        println!(
+            "    [Video {:.1}s-{:.1}s] {} -> queries: {:?}",
+            cue.start, cue.end, cue.visual_brief, cue.queries
+        );
+    }
+    let _ = std::io::stdout().flush();
+
+    Ok(PlanResult {
+        cues: filtered,
+        topic_tags: Vec::new(),
+    })
+}

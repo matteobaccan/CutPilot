@@ -1,0 +1,44 @@
+# Build Rust
+/target/
+
+# Tool esterni locali (inga, ffmpeg, ffprobe)
+/tool/
+
+# Cartelle locali di lavoro / test / output / cache
+/video/
+/output/
+.autovideo_cache/
+
+# Configurazione locale con chiavi e percorsi
+.env
+.env.local
+
+# Media e sottotitoli generati o di test
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.m4v
+*.wav
+*.mp3
+*.flac
+*.ass
+*.srt
+*.vtt
+
+# Eventuali pesi di modelli AI locali
+*.gguf
+*.bin
+*.safetensors
+*.onnx
+
+# Residui/cache e file di sistema
+__pycache__/
+*.py[cod]
+*.log
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Mantieni la cartella B-roll vuota nel repo
+!assets/broll/.gitkeep

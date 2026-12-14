@@ -1,0 +1,21 @@
+[package]
+name = "autovideo"
+version = "0.1.0"
+edition = "2021"
+description = "Automatic talking-head video editor in Rust with Whisper, Ollama, hybrid B-roll, optional jump-cut and subtitles."
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive", "env"] }
+colored = "3.0"
+comfy-table = "7.1"
+dotenvy = "0.15"
+regex = "1.11"
+reqwest = { version = "0.12", features = ["blocking", "json", "multipart"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.15"
+thiserror = "2.0"
+unicode-normalization = "0.1"
+walkdir = "2.5"
+which = "7.0"
