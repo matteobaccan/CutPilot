@@ -37,6 +37,7 @@ pub const BAN_RAW_QUERY_TOKENS: &[&str] = &[
     "jdk",
     "arm",
     "ram",
+    "pi",
 ];
 
 const QUERY_FALLBACK_STOPWORDS: &[&str] = &[
@@ -48,13 +49,28 @@ const QUERY_FALLBACK_STOPWORDS: &[&str] = &[
 const QUERY_FILLER_TOKENS: &[&str] = &[
     "a", "an", "the", "with", "their", "that", "while", "showing", "looking", "pointing",
     "front", "near", "down", "into", "on", "in", "at", "of", "to", "by", "is", "are", "its",
-    "very", "through", "from", "over", "under", "and", "for",
+    "very", "through", "from", "over", "under", "and", "for", "nearby", "placement", "contrast",
+    "consumption", "observer", "various", "concept", "symbolizing", "animation", "effect",
 ];
 
 const BANNED_IMPACT_WORDS: &[&str] = &[
     "grazie", "ciao", "benvenuti", "buongiorno", "buonasera", "andata", "esattamente", "allora",
     "quindi", "ok", "si", "sì", "no", "una", "parola",
 ];
+
+const VAGUE_SINGLE_IMPACT_WORDS: &[&str] = &[
+    "macchina", "mancante", "cosa", "modo", "punto", "parte", "sistema", "struttura", "tipo",
+    "fatto", "qualcosa", "esempio", "livello",
+];
+
+const DANGLING_STATEMENT_ENDINGS: &[&str] = &[
+    "il", "lo", "la", "i", "gli", "le", "un", "uno", "una", "di", "a", "da", "in", "con", "su",
+    "per", "tra", "fra", "del", "della", "dei", "degli", "delle", "al", "alla", "nel", "nella",
+    "sul", "sulla", "che", "cui", "quale", "e", "ed", "o", "ma", "però", "se", "molto", "meno",
+    "più", "appunto", "proprio", "solo", "anche", "quando", "dove", "come", "questo", "quello",
+];
+
+const BROKEN_STATEMENT_STARTS: &[&str] = &["modo", "quanto", "cui", "quale"];
 
 const CLOSING_GREETING_TOKENS: &[&str] = &[
     "grazie",
@@ -72,10 +88,10 @@ const CLOSING_GREETING_TOKENS: &[&str] = &[
     "welcome",
 ];
 
-/// Validates that a StrongAnswer excerpt is a substantive statement rather than a question or greeting.
+/// Validates that a StrongAnswer excerpt is a complete, substantive statement rather than a fragment, question, or greeting.
 pub fn is_valid_strong_answer(spoken_excerpt: &str, start: f64, video_duration: f64) -> bool {
     let trimmed = spoken_excerpt.trim();
-    if trimmed.is_empty() || trimmed.ends_with('?') {
+    if trimmed.is_empty() || trimmed.ends_with('?') || trimmed.ends_with(',') {
         return false;
     }
     if video_duration > 40.0 && start < 15.0 {
@@ -90,6 +106,16 @@ pub fn is_valid_strong_answer(spoken_excerpt: &str, start: f64, video_duration: 
         return false;
     }
     if CLOSING_GREETING_TOKENS.contains(&tokens[0].as_str()) {
+        return false;
+    }
+    if BROKEN_STATEMENT_STARTS.contains(&tokens[0].as_str()) {
+        return false;
+    }
+    if tokens
+        .last()
+        .map(|last| DANGLING_STATEMENT_ENDINGS.contains(&last.as_str()))
+        .unwrap_or(true)
+    {
         return false;
     }
     if video_duration > 20.0
@@ -414,8 +440,8 @@ pub fn pass1_act_schema(min_id: usize, max_id: usize) -> Value {
             "tone": { "type": "string", "maxLength": 80 },
             "video_scenes": {
                 "type": "array",
-                "minItems": 1,
-                "maxItems": 2,
+                "minItems": 2,
+                "maxItems": 3,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -431,7 +457,7 @@ pub fn pass1_act_schema(min_id: usize, max_id: usize) -> Value {
             "strong_answer": {
                 "type": "array",
                 "minItems": 0,
-                "maxItems": 1,
+                "maxItems": 2,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -446,12 +472,12 @@ pub fn pass1_act_schema(min_id: usize, max_id: usize) -> Value {
             "impact_word": {
                 "type": "array",
                 "minItems": 0,
-                "maxItems": 1,
+                "maxItems": 2,
                 "items": {
                     "type": "object",
                     "properties": {
                         "line_id": { "type": "integer", "minimum": min_id, "maximum": hi },
-                        "word": { "type": "string", "maxLength": 24 },
+                        "word": { "type": "string", "maxLength": 54 },
                         "emotion": { "type": "string", "maxLength": 36 }
                     },
                     "required": ["line_id", "word", "emotion"],
@@ -529,21 +555,22 @@ fn build_act_pass1_prompt(
         "Sei un regista YouTube di altissima qualità. Analizza questo segmento (Atto {act_num} di {total_acts}, lingua '{lang}').\n\
          Il tuo compito NON è illustrare letteralmente i sostantivi tecnici, ma tradurre il SOTTOTESTO in emozioni, allusioni visive, contrasti e risposte forti.\n\n\
          Compila il JSON scegliendo gli ID riga ESATTI tra {min_id} e {max_id}:\n\
-         1) `video_scenes` (1-2 scene {scene_hints}):\n\
-            - Scegli righe in cui lo speaker spiega un concetto concreto (evita brevi domande dell'intervistatore e saluti).\n\
+         - IMPORTANTE: usa `line_id` DIVERSI tra `video_scenes`, `strong_answer` e `impact_word` (non riutilizzare mai lo stesso `line_id` tra categorie diverse, e distanzia le `video_scenes` di almeno 2 righe l'una dall'altra così tutto l'Atto ha B-roll senza vuoti).\n\
+         1) `video_scenes` (2-3 scene ben distribuite nell'Atto {scene_hints}):\n\
+            - Scegli 2-3 righe distanziate tra loro nell'Atto in cui lo speaker spiega un concetto concreto (evita brevi domande dell'intervistatore, saluti e vuoti lunghi senza B-roll).\n\
             - `visual_idea`: metafora visiva sobria, realistica e filmabile in stock video, coerente con il tono e il tema del parlato \
               (es. lavoro al banco, ingranaggi di precisione, flussi di dati o traffico, grafici/indicatori, contrasto di scala tra strumento compatto e grande infrastruttura). \
               VIETATO usare nomi di marchi, software, linguaggi o città. \
               VIETATO inventare giochi di parole letterali o scene bizzarre/surreali sconnesse dal contesto (es. MAI trasformare 'macchina' in automobili, camion dei pompieri o auto in fiamme, né cibo o rovine abbandonate se il parlato è tecnico e pacato). \
-              Varietà visiva: evita di ripetere lo stesso cliché (es. 'persona in una stanza deserta/vuota') in più scene.\n\
+              Varietà visiva: evita di ripetere lo stesso cliché (es. 'persona in una stanza deserta/vuota') in più scene.
+            - `role`: varia il ruolo in base al testo: usa 'emotion' per momenti esplicativi o di atmosfera, 'allusion' per metafore visive, e 'contrast' SOLO quando lo speaker contrappone esplicitamente due opposti (es. piccolo vs grande, lento vs veloce, prototipo vs produzione), evitando di mettere sempre 'contrast'.
             - `emotion`: atmosfera emotiva reale (es. 'tensione', 'curiosità', 'precisione', 'fatica', 'chiarezza', 'slancio'), MAI ripetere 'allusion'/'emotion'/'contrast'.\n\
-         2) `strong_answer` (0-1 elemento — SLIDE BIANCA parola-per-parola {closing_hint}):\n\
-            - Usalo SOLO se una riga in questo Atto contiene una frase completa di almeno 3 parole che esprima una risposta decisa a una domanda, un verdetto netto o una conclusione sostanziale dello speaker.\n\
-            - MAI su domande che finiscono con '?', MAI su saluti o ringraziamenti ('Grazie', 'Ciao', 'Arrivederci', 'A presto').\n\
-            - `spoken_excerpt`: copia le parole ESATTE pronunciate in quella riga `[L{{line_id}}]`.\n\
-         3) `impact_word` (0-1 elemento — SLIDE SCURA ad alto impatto):\n\
-            - SOLO se una riga contiene 1 parola forte di svolta drammatica pronunciata proprio lì (es. problema, limiti, produzione).\n\
-            - Nel campo `word` metti SOLO quella 1 singola parola, MAI saluti come 'grazie' o frasi lunghe.\n\n\
+         2) `strong_answer` (0-2 elementi — SLIDE BIANCA parola-per-parola {closing_hint}):\n\
+            - Scegli singole affermazioni COMPLETE e autonome dello speaker che calcano una tesi, un confronto o un verdetto netto (es. 'Sicuramente è più efficiente PHP', 'In produzione serve una macchina più carrozzata').\n\
+            - Copia la frase o proposizione COMPLETA da `[L{{line_id}}]` (mai frammenti troncati a metà o su una virgola, mai domande con '?', mai saluti/ringraziamenti).\n\
+         3) `impact_word` (0-2 elementi — CARD SCURA di concetto chiave):\n\
+            - Nel campo `word` scrivi una **frase breve di 2-5 parole di senso compiuto** che calca il concetto chiave pronunciato in `[L{{line_id}}]` (es. 'Macchina con risorse limitate', 'Nessuna distro server', 'PHP più efficiente').\n\
+            - MAI mettere una singola parola generica o isolata senza senso (come 'macchina', 'mancante', 'cosa', 'modo') e MAI saluti.\n\n\
          Righe dell'Atto {act_num}:\n{lines_text}"
     )
 }
@@ -569,11 +596,14 @@ fn build_pass2_prompt(analysis: &DramaturgyAnalysis, video_beats: &[(usize, &Nar
         "Sei un direttore della fotografia. Tema: {} | Tono: {}.\n\
          Per CIASCUNO dei {} beat video qui sotto (`beat_index` da 0 a {}), genera:\n\
          - `visual_brief`: 1 frase visiva CONCRETA in INGLESE (soggetto fisico + atmosfera) per la giuria Vision.\n\
-         - `queries`: 3 query IN INGLESE per Pixabay video. Ogni query DEVE essere composta da **2 a 4 semplici parole chiave inglesi** \
-           (NON frasi complete! Massimo 4 parole, senza articoli né congiunzioni).\n\
-         Regole obbligatorie:\n\
-         - Traduci termini tecnici ambigui italiani come 'macchina' in 'computer', 'server', 'hardware' o 'workstation' (MAI 'car', 'fire engine', 'coffee machine', 'vehicle').\n\
-         - Genera query Pixabay con soggetti visivi concreti e inequivocabili (es. 'server rack lights', 'precision clockwork gears', 'minimalist workspace laptop', 'data analytics screen'), evitando formule vaghe come 'small machine' o 'empty room' che riportano elettrodomestici o rovine.\n\
+         - `queries`: 3 query IN INGLESE per Pixabay video. Ogni query DEVE essere composta da **2 a 3 parole fotografiche concrete** che descrivono riprese reali da telecamera da documentario \
+           (es. 'server room', 'developer typing laptop', 'circuit board closeup', 'data center rack', 'electronics workbench', 'computer code monitor', 'network cables lights'). \
+           NON frasi complete, senza articoli né congiunzioni.
+         Regole obbligatorie:
+         - Traduci termini tecnici ambigui italiani come 'macchina' in 'computer', 'server', 'hardware' o 'workstation' (MAI 'car', 'fire engine', 'coffee machine', 'vehicle').
+         - Per temi informatici/server preferisci soggetti hardware o di lavoro reali ('circuit board microchip', 'server rack cables', 'developer typing laptop', 'electronics workbench', 'computer hardware cooling', 'code screen monitor'), evitando formule vaghe come 'small device' o 'compact device' che portano a smartphone generici o mini-ventilatori.
+         - VIETATO usare parole astratte/editoriali nelle query ('contrast', 'nearby', 'placement', 'consumption', 'observer', 'transformation', 'growth', 'animation', 'real time') e VIETATO chiedere grafiche 3D, icone, lucchetti, codici Matrix o timer.
+         - Tutte le scene devono essere coerenti con lo stesso documentario cinematografico sul tema del video (evita ponti, nuvole temporali, formule vaghe come 'small machine' o 'empty room', o soggetti casuali).
          - VIETATO usare nomi di linguaggi di programmazione, software, marchi o città.\n\
          Non saltare nessun `beat_index`. Rispondi SOLO con JSON schema `shots`.\n\n\
          Beat video:\n{payload}",
@@ -741,6 +771,198 @@ pub fn align_text_to_words(
     Some((start, end, phrase))
 }
 
+/// Aligns a target statement to a complete spoken clause or sentence without truncating mid-phrase or on commas.
+pub fn align_complete_statement(
+    transcript: &Transcript,
+    target_text: &str,
+    hint_start: f64,
+    max_duration: f64,
+) -> Option<(f64, f64, String)> {
+    let all_words: Vec<&WordTimestamp> = transcript
+        .segments
+        .iter()
+        .flat_map(|s| s.words.iter())
+        .filter(|w| !w.word.trim().is_empty())
+        .collect();
+    if all_words.is_empty() {
+        return None;
+    }
+
+    let mut target_tokens: Vec<String> = target_text
+        .split_whitespace()
+        .map(normalize_match_token)
+        .filter(|t| t.chars().count() >= 3)
+        .take(8)
+        .collect();
+    if target_tokens.len() < 2 {
+        target_tokens = target_text
+            .split_whitespace()
+            .map(normalize_match_token)
+            .filter(|t| !t.is_empty())
+            .take(8)
+            .collect();
+    }
+    if target_tokens.len() < 2 {
+        return None;
+    }
+
+    let word_norms: Vec<String> = all_words
+        .iter()
+        .map(|w| normalize_match_token(&w.word))
+        .collect();
+
+    let mut best_anchor: Option<(i64, usize, usize)> = None;
+    for i in 0..all_words.len() {
+        let first_match = target_tokens[..target_tokens.len().min(3)]
+            .iter()
+            .any(|t| !word_norms[i].is_empty() && word_norms[i] == *t);
+        if !first_match {
+            continue;
+        }
+
+        let start_t = all_words[i].start;
+        let mut matched_targets: HashSet<usize> = HashSet::new();
+        let mut last_match_j = i;
+
+        for j in i..all_words.len().min(i + 22) {
+            if all_words[j].end - start_t > max_duration + 0.4 {
+                break;
+            }
+            let wn = &word_norms[j];
+            if let Some(t_idx) = target_tokens.iter().position(|t| *t == *wn) {
+                if matched_targets.insert(t_idx) {
+                    last_match_j = j;
+                }
+            }
+        }
+
+        if matched_targets.len() < 2 {
+            continue;
+        }
+
+        let dist_ms = ((start_t - hint_start).abs() * 1000.0).round() as i64;
+        let score = (matched_targets.len() as i64) * 100_000 - dist_ms;
+        if best_anchor.map(|(bs, _, _)| score > bs).unwrap_or(true) {
+            best_anchor = Some((score, i, last_match_j));
+        }
+    }
+
+    let (_, mut s_idx, last_match_j) = best_anchor?;
+
+    // Expand left up to 10 words to recover clause/sentence start without crossing sentence breaks or long pauses.
+    for _ in 0..10 {
+        if s_idx == 0 {
+            break;
+        }
+        let prev_raw = all_words[s_idx - 1].word.trim();
+        if prev_raw.ends_with('.') || prev_raw.ends_with('!') || prev_raw.ends_with('?') {
+            break;
+        }
+        let gap = all_words[s_idx].start - all_words[s_idx - 1].end;
+        if gap > 0.40 {
+            break;
+        }
+        if all_words[last_match_j].end - all_words[s_idx - 1].start > max_duration {
+            break;
+        }
+        s_idx -= 1;
+    }
+
+    // If we still start on a broken fragment token (e.g. "modo"), step left one more time if within duration.
+    if BROKEN_STATEMENT_STARTS.contains(&word_norms[s_idx].as_str()) && s_idx > 0 {
+        let prev_raw = all_words[s_idx - 1].word.trim();
+        let gap = all_words[s_idx].start - all_words[s_idx - 1].end;
+        if !prev_raw.ends_with('.')
+            && !prev_raw.ends_with('!')
+            && !prev_raw.ends_with('?')
+            && gap <= 0.45
+            && (all_words[last_match_j].end - all_words[s_idx - 1].start) <= max_duration
+        {
+            s_idx -= 1;
+        }
+    }
+
+    let start_t = all_words[s_idx].start;
+    let mut sentence_end: Option<usize> = None;
+    let mut pause_end: Option<usize> = None;
+    let mut comma_end: Option<usize> = None;
+
+    for j in last_match_j..all_words.len().min(s_idx + 24) {
+        if all_words[j].end - start_t > max_duration {
+            break;
+        }
+        let raw = all_words[j].word.trim();
+        let norm = &word_norms[j];
+        let word_count = j - s_idx + 1;
+
+        if (raw.ends_with('.') || raw.ends_with('!')) && word_count >= 3 {
+            sentence_end = Some(j);
+            break;
+        }
+        if pause_end.is_none()
+            && word_count >= 3
+            && !DANGLING_STATEMENT_ENDINGS.contains(&norm.as_str())
+        {
+            let next_gap = all_words
+                .get(j + 1)
+                .map(|nw| nw.start - all_words[j].end)
+                .unwrap_or(1.0);
+            if next_gap > 0.55 {
+                pause_end = Some(j);
+            }
+        }
+        if raw.ends_with(',')
+            && word_count >= 4
+            && !DANGLING_STATEMENT_ENDINGS.contains(&norm.as_str())
+        {
+            comma_end = Some(j);
+        }
+    }
+
+    let end_j = sentence_end.or(pause_end).or(comma_end).or_else(|| {
+        let wc = last_match_j.saturating_sub(s_idx) + 1;
+        let next_gap = all_words
+            .get(last_match_j + 1)
+            .map(|nw| nw.start - all_words[last_match_j].end)
+            .unwrap_or(1.0);
+        if wc >= 4
+            && next_gap >= 0.25
+            && !DANGLING_STATEMENT_ENDINGS.contains(&word_norms[last_match_j].as_str())
+        {
+            Some(last_match_j)
+        } else {
+            None
+        }
+    })?;
+
+    if BROKEN_STATEMENT_STARTS.contains(&word_norms[s_idx].as_str())
+        || DANGLING_STATEMENT_ENDINGS.contains(&word_norms[end_j].as_str())
+    {
+        return None;
+    }
+
+    let mut words_out: Vec<String> = all_words[s_idx..=end_j]
+        .iter()
+        .map(|w| w.word.trim().to_string())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words_out.len() < 3 {
+        return None;
+    }
+    if let Some(last) = words_out.last_mut() {
+        if last.ends_with(',') {
+            last.pop();
+        }
+    }
+    let phrase = words_out.join(" ");
+    let start = round3(all_words[s_idx].start.max(0.0));
+    let mut end = round3(all_words[end_j].end.min(start + max_duration));
+    if end <= start + 0.4 {
+        end = round3(start + 1.0);
+    }
+    Some((start, end, phrase))
+}
+
 pub fn clean_impact_word(raw_word: &str, spoken_excerpt: &str) -> Option<String> {
     if spoken_excerpt.trim().ends_with('?') {
         return None;
@@ -752,7 +974,7 @@ pub fn clean_impact_word(raw_word: &str, spoken_excerpt: &str) -> Option<String>
     }
 
     let quote_re =
-        Regex::new(r#"(?:^|\s)['"“«]([A-Za-zÀ-ÖØ-öø-ÿ0-9.,!?\- ]{1,32})['"”»](?:\s|$|[.,!?])"#)
+        Regex::new(r#"(?:^|\s)['"“«]([A-Za-zÀ-ÖØ-öø-ÿ0-9.,!?\- ]{1,54})['"”»](?:\s|$|[.,!?])"#)
             .expect("valid regex");
     let candidate_owned = if let Some(caps) = quote_re.captures(trimmed) {
         caps[1].trim().to_string()
@@ -775,15 +997,23 @@ pub fn clean_impact_word(raw_word: &str, spoken_excerpt: &str) -> Option<String>
         s
     };
 
-    let words: Vec<String> = candidate_owned
+    let mut words: Vec<String> = candidate_owned
         .split_whitespace()
-        .take(2)
+        .take(5)
         .map(|w| {
             w.trim_matches(|c: char| matches!(c, '\'' | '"' | '“' | '”' | '«' | '»' | ':' | ';'))
                 .to_string()
         })
         .filter(|w| !w.is_empty())
         .collect();
+    if let Some(last) = words.last_mut() {
+        *last = last
+            .trim_end_matches(|c: char| matches!(c, ',' | ';' | ':'))
+            .to_string();
+        if last.is_empty() {
+            words.pop();
+        }
+    }
     if words.is_empty() {
         return None;
     }
@@ -805,7 +1035,21 @@ pub fn clean_impact_word(raw_word: &str, spoken_excerpt: &str) -> Option<String>
         return None;
     }
 
-    Some(words.join(" "))
+    if words.len() == 1 && VAGUE_SINGLE_IMPACT_WORDS.contains(&first_norm.as_str()) {
+        return None;
+    }
+
+    let mut joined = words.join(" ");
+    if words.len() >= 2 {
+        let mut chars = joined.chars();
+        if let Some(first_ch) = chars.next() {
+            if first_ch.is_lowercase() {
+                joined = format!("{}{}", first_ch.to_uppercase(), chars.as_str());
+            }
+        }
+    }
+
+    Some(joined)
 }
 
 pub fn curate_dramaturgy_beats(
@@ -861,6 +1105,9 @@ pub fn curate_dramaturgy_beats(
 
     let act1_cutoff = video_duration * 0.30;
 
+    let max_strong = ((video_duration / 55.0).round() as usize).clamp(2, 5);
+    let max_impact = ((video_duration / 65.0).round() as usize).clamp(2, 4);
+
     let strong_indices: Vec<usize> = prelim
         .iter()
         .enumerate()
@@ -878,7 +1125,7 @@ pub fn curate_dramaturgy_beats(
                 .rev()
                 .filter(|&&i| prelim[i].start < act1_cutoff),
         )
-        .take(3)
+        .take(max_strong)
     {
         keep_strong.insert(idx);
     }
@@ -900,7 +1147,7 @@ pub fn curate_dramaturgy_beats(
                 .rev()
                 .filter(|&&i| prelim[i].start < act1_cutoff),
         )
-        .take(2)
+        .take(max_impact)
     {
         keep_impact.insert(idx);
     }
@@ -1009,7 +1256,7 @@ pub fn analyze_dramaturgy(
         );
         let _ = std::io::stdout().flush();
 
-        let val = call_director_llm(&prompt, &schema, options, options.think_budget, 0.45, 1024)?;
+        let val = call_director_llm(&prompt, &schema, options, options.think_budget, 0.45, 1536)?;
         if let Some(t) = val.get("theme").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
             if !themes.iter().any(|x: &String| x.eq_ignore_ascii_case(t)) {
                 themes.push(t.to_string());
@@ -1026,40 +1273,8 @@ pub fn analyze_dramaturgy(
             all_lines.get(clamped).unwrap_or(&act_lines[0])
         };
 
-        if let Some(arr) = val.get("video_scenes").and_then(|v| v.as_array()) {
-            for item in arr {
-                let Some(obj) = item.as_object() else { continue; };
-                let Some(lid) = obj.get("line_id").and_then(|v| v.as_u64()) else { continue; };
-                let line = resolve_line(lid as usize);
-                let parsed_role = parse_editorial_role(obj.get("role").and_then(|v| v.as_str()));
-                let role = match parsed_role {
-                    EditorialRole::Allusion | EditorialRole::Emotion | EditorialRole::Contrast => parsed_role,
-                    _ => EditorialRole::Allusion,
-                };
-                let visual_idea = obj
-                    .get("visual_idea")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if visual_idea.is_empty() {
-                    continue;
-                }
-                raw_beats.push(NarrativeBeat {
-                    start: line.start,
-                    end: line.end,
-                    spoken_excerpt: line.text.clone(),
-                    role,
-                    emotion: obj
-                        .get("emotion")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("focus")
-                        .trim()
-                        .to_string(),
-                    visual_idea,
-                });
-            }
-        }
+        let mut occupied_line_ids: HashSet<usize> = HashSet::new();
+        let mut act_slide_spans: Vec<(f64, f64)> = Vec::new();
 
         if let Some(arr) = val.get("strong_answer").and_then(|v| v.as_array()) {
             for item in arr {
@@ -1077,14 +1292,27 @@ pub fn analyze_dramaturgy(
                 } else {
                     llm_excerpt
                 };
-                let (s, e, aligned_text) = align_text_to_words(
+                let aligned = align_complete_statement(
                     transcript,
                     &target_phrase,
                     line.start,
-                    options.max_duration.max(3.6),
+                    options.max_duration.max(6.0),
                 )
-                .unwrap_or((line.start, line.end, line.text.clone()));
+                .or_else(|| {
+                    if is_valid_strong_answer(&line.text, line.start, video_duration)
+                        && (line.end - line.start) <= 6.0
+                    {
+                        Some((line.start, line.end, line.text.clone()))
+                    } else {
+                        None
+                    }
+                });
+                let Some((s, e, aligned_text)) = aligned else {
+                    continue;
+                };
 
+                occupied_line_ids.insert(line.id);
+                act_slide_spans.push((s, e));
                 raw_beats.push(NarrativeBeat {
                     start: s,
                     end: e,
@@ -1114,18 +1342,31 @@ pub fn analyze_dramaturgy(
                 let Some(clean_word) = clean_impact_word(raw_word, &line.text) else {
                     continue;
                 };
+                if clean_word.split_whitespace().count() < 2 {
+                    continue;
+                }
+                let impact_dur = 2.1;
                 let (s, e, matched_excerpt) =
-                    align_text_to_words(transcript, &clean_word, line.start, 1.35)
+                    align_text_to_words(transcript, &clean_word, line.start, 2.4)
                         .map(|(ws, _, mw)| {
-                            let ws_end = round3((ws + 1.25).min(video_duration));
+                            let ws_end = round3((ws + impact_dur).min(video_duration));
                             (ws, ws_end, mw)
                         })
                         .unwrap_or((
                             line.start,
-                            round3((line.start + 1.25).min(video_duration)),
+                            round3((line.start + impact_dur).min(video_duration)),
                             line.text.clone(),
                         ));
 
+                let inside_question = transcript.segments.iter().any(|seg| {
+                    seg.text.trim().ends_with('?') && s >= seg.start - 0.1 && s <= seg.end + 0.1
+                });
+                if inside_question {
+                    continue;
+                }
+
+                occupied_line_ids.insert(line.id);
+                act_slide_spans.push((s, e));
                 raw_beats.push(NarrativeBeat {
                     start: s,
                     end: e,
@@ -1138,6 +1379,109 @@ pub fn analyze_dramaturgy(
                         .trim()
                         .to_string(),
                     visual_idea: clean_word,
+                });
+            }
+        }
+
+        let mut used_video_starts: Vec<f64> = Vec::new();
+        let line_is_available = |cand: &NumberedLine,
+                                 occupied: &HashSet<usize>,
+                                 slide_spans: &[(f64, f64)],
+                                 v_starts: &[f64],
+                                 min_v_spacing: f64|
+         -> bool {
+            if occupied.contains(&cand.id) || cand.text.trim().ends_with('?') {
+                return false;
+            }
+            if (act_idx == 0 && cand.id == min_id)
+                || (act_idx + 1 == total_acts && cand.id == max_id)
+            {
+                return false;
+            }
+            let cand_end = round3(
+                (cand.start + options.max_duration)
+                    .min(cand.end.max(cand.start + options.min_duration))
+                    .min(video_duration),
+            );
+            let collides_slide = slide_spans
+                .iter()
+                .any(|&(ss, se)| cand.start < se + options.min_gap && cand_end + options.min_gap > ss);
+            if collides_slide {
+                return false;
+            }
+            v_starts
+                .iter()
+                .all(|&vs| (cand.start - vs).abs() >= min_v_spacing)
+        };
+
+        if let Some(arr) = val.get("video_scenes").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(obj) = item.as_object() else { continue; };
+                let Some(lid) = obj.get("line_id").and_then(|v| v.as_u64()) else { continue; };
+                let line = resolve_line(lid as usize);
+                let parsed_role = parse_editorial_role(obj.get("role").and_then(|v| v.as_str()));
+                let role = match parsed_role {
+                    EditorialRole::Allusion | EditorialRole::Emotion | EditorialRole::Contrast => parsed_role,
+                    _ => EditorialRole::Allusion,
+                };
+                let visual_idea = obj
+                    .get("visual_idea")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if visual_idea.is_empty() {
+                    continue;
+                }
+
+                let chosen_line = if line_is_available(
+                    line,
+                    &occupied_line_ids,
+                    &act_slide_spans,
+                    &used_video_starts,
+                    8.0,
+                ) {
+                    line
+                } else {
+                    let mut candidates: Vec<&NumberedLine> = act_lines
+                        .iter()
+                        .filter(|cand| {
+                            line_is_available(
+                                cand,
+                                &occupied_line_ids,
+                                &act_slide_spans,
+                                &used_video_starts,
+                                6.0,
+                            )
+                        })
+                        .collect();
+                    candidates.sort_by_key(|cand| (cand.id as isize - line.id as isize).abs());
+                    match candidates.into_iter().next() {
+                        Some(alt) => alt,
+                        None => continue,
+                    }
+                };
+
+                let v_end = round3(
+                    (chosen_line.start + options.max_duration)
+                        .min(chosen_line.end.max(chosen_line.start + options.min_duration))
+                        .min(video_duration),
+                );
+                occupied_line_ids.insert(chosen_line.id);
+                used_video_starts.push(chosen_line.start);
+
+                raw_beats.push(NarrativeBeat {
+                    start: chosen_line.start,
+                    end: v_end,
+                    spoken_excerpt: chosen_line.text.clone(),
+                    role,
+                    emotion: obj
+                        .get("emotion")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("focus")
+                        .trim()
+                        .to_string(),
+                    visual_idea,
                 });
             }
         }
@@ -1284,10 +1628,16 @@ pub fn direct_edit_plan(
 
     for beat in &analysis.beats {
         if matches!(beat.role, EditorialRole::StrongAnswer | EditorialRole::ImpactWord) {
+            let is_multi_impact = beat.role == EditorialRole::ImpactWord
+                && beat.visual_idea.split_whitespace().count() >= 2;
             let (min_d, max_d) = if beat.role == EditorialRole::ImpactWord {
-                (1.0, 1.5)
+                if is_multi_impact {
+                    (1.5, 2.5)
+                } else {
+                    (1.1, 1.6)
+                }
             } else {
-                (options.min_duration.min(2.0), options.max_duration.max(4.0))
+                (options.min_duration.min(2.0), options.max_duration.max(6.0))
             };
             let (s, e) = clamp_cue_span(beat.start, beat.end, min_d, max_d, video_duration);
             let slide_text = if beat.role == EditorialRole::ImpactWord {
@@ -1296,7 +1646,7 @@ pub fn direct_edit_plan(
                 } else {
                     beat.spoken_excerpt.as_str()
                 };
-                raw.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
+                raw.split_whitespace().take(6).collect::<Vec<_>>().join(" ")
             } else if !beat.spoken_excerpt.trim().is_empty() {
                 beat.spoken_excerpt.clone()
             } else {
@@ -1379,7 +1729,7 @@ pub fn direct_edit_plan(
 
     match options.slide_style {
         SlideStyle::Rsvp => {
-            sync_rsvp_slides_to_transcript(&mut filtered, transcript, options.max_duration);
+            sync_rsvp_slides_to_transcript(&mut filtered, transcript, options.max_duration.max(6.0));
             filtered.retain(|c| {
                 c.role != EditorialRole::StrongAnswer
                     || is_valid_strong_answer(
@@ -1413,6 +1763,6 @@ pub fn direct_edit_plan(
 
     Ok(PlanResult {
         cues: filtered,
-        topic_tags: Vec::new(),
+        topic_tags: crate::planner::infer_topic_tags(transcript, &[]),
     })
 }

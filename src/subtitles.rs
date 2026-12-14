@@ -180,6 +180,28 @@ pub fn generate_ass_subtitles(
     Ok(output_path.to_path_buf())
 }
 
+fn split_balanced_two_lines(text: &str, min_chars: usize) -> (String, bool) {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() >= 3 && text.chars().count() > min_chars {
+        let mut best_split = words.len() / 2;
+        let mut best_diff = usize::MAX;
+        for idx in 1..words.len() {
+            let left_len = words[..idx].join(" ").chars().count();
+            let right_len = words[idx..].join(" ").chars().count();
+            let diff = left_len.abs_diff(right_len);
+            if diff < best_diff {
+                best_diff = diff;
+                best_split = idx;
+            }
+        }
+        let line1 = escape_ass_text(&words[..best_split].join(" "));
+        let line2 = escape_ass_text(&words[best_split..].join(" "));
+        (format!("{line1}\\N{line2}"), true)
+    } else {
+        (escape_ass_text(text), false)
+    }
+}
+
 fn format_slide_headline(raw: &str) -> (String, bool) {
     let cleaned = raw
         .trim()
@@ -198,25 +220,8 @@ fn format_slide_headline(raw: &str) -> (String, bool) {
         }
     }
 
-    let quoted_words: Vec<&str> = normalized.split_whitespace().collect();
-    if quoted_words.len() >= 3 && normalized.chars().count() > 20 {
-        let mut best_split = quoted_words.len() / 2;
-        let mut best_diff = usize::MAX;
-        for idx in 1..quoted_words.len() {
-            let left_len = quoted_words[..idx].join(" ").chars().count();
-            let right_len = quoted_words[idx..].join(" ").chars().count();
-            let diff = left_len.abs_diff(right_len);
-            if diff < best_diff {
-                best_diff = diff;
-                best_split = idx;
-            }
-        }
-        let line1 = escape_ass_text(&quoted_words[..best_split].join(" "));
-        let line2 = escape_ass_text(&quoted_words[best_split..].join(" "));
-        (format!("“{line1}\\N{line2}”"), true)
-    } else {
-        (format!("“{}”", escape_ass_text(&normalized)), false)
-    }
+    let (body, two_lines) = split_balanced_two_lines(&normalized, 20);
+    (format!("“{body}”"), two_lines)
 }
 
 pub fn generate_slides_ass(
@@ -318,6 +323,11 @@ pub fn generate_rsvp_slides_ass(
     } else {
         ((height as f64 * 0.16).round() as u32).max(36)
     };
+    let impact_phrase_font_size = if is_portrait {
+        ((width as f64 * 0.10).round() as u32).max(26)
+    } else {
+        ((height as f64 * 0.105).round() as u32).max(26)
+    };
     let margin_lr = ((width as f64 * 0.06).round() as u32).max(20);
 
     let mut content = format!(
@@ -354,12 +364,21 @@ pub fn generate_rsvp_slides_ass(
                 .trim_matches(|c: char| matches!(c, '"' | '\'' | '«' | '»' | '“' | '”'))
                 .to_string();
             if !impact_text.is_empty() {
-                content.push_str(&format!(
-                    "Dialogue: 0,{},{},ImpactWord,,0,0,0,,{{\\fad(80,80)}}{}\n",
-                    format_ass_timestamp(slide_start),
-                    format_ass_timestamp(slide_end),
-                    escape_ass_text(&impact_text)
-                ));
+                if impact_text.chars().count() <= 14 {
+                    content.push_str(&format!(
+                        "Dialogue: 0,{},{},ImpactWord,,0,0,0,,{{\\fad(80,80)}}{}\n",
+                        format_ass_timestamp(slide_start),
+                        format_ass_timestamp(slide_end),
+                        escape_ass_text(&impact_text)
+                    ));
+                } else {
+                    let (body, _) = split_balanced_two_lines(&impact_text, 14);
+                    content.push_str(&format!(
+                        "Dialogue: 0,{},{},ImpactWord,,0,0,0,,{{\\fad(80,80)\\fs{impact_phrase_font_size}}}{body}\n",
+                        format_ass_timestamp(slide_start),
+                        format_ass_timestamp(slide_end)
+                    ));
+                }
             }
             continue;
         }
@@ -370,7 +389,10 @@ pub fn generate_rsvp_slides_ass(
                 .segments
                 .iter()
                 .flat_map(|s| s.words.iter())
-                .filter(|w| w.end >= slide_start - 0.15 && w.start <= slide_end + 0.15)
+                .filter(|w| {
+                    let mid = (w.start + w.end) * 0.5;
+                    mid >= slide_start - 0.04 && mid <= slide_end + 0.04
+                })
                 .filter(|w| !clean_word(&w.word).is_empty())
                 .collect();
             matched.sort_by(|a, b| a.start.total_cmp(&b.start));
@@ -464,6 +486,12 @@ pub fn generate_rsvp_slides_ass(
                     word_timings.push((cursor, w_end, word.to_string()));
                 }
                 cursor = w_end;
+            }
+        }
+
+        if let Some((_, _, last_w)) = word_timings.last_mut() {
+            if last_w.ends_with(',') {
+                last_w.pop();
             }
         }
 

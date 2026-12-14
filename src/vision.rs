@@ -19,6 +19,7 @@ pub struct VisionConfig {
     pub vision_model: String,
     pub min_score: u8,
     pub preferred_score: u8,
+    pub topic_tags: Vec<String>,
 }
 
 impl Default for VisionConfig {
@@ -28,6 +29,7 @@ impl Default for VisionConfig {
             vision_model: "hf://unsloth/gemma-4-E2B-it-GGUF".to_string(),
             min_score: 6,
             preferred_score: 8,
+            topic_tags: Vec::new(),
         }
     }
 }
@@ -275,17 +277,24 @@ pub fn judge_candidates_with_vision_and_tags(
         )
     };
 
+    let topic_line = if cfg.topic_tags.is_empty() {
+        String::new()
+    } else {
+        format!("\n- Documentary topic context: {}", cfg.topic_tags.join(", "))
+    };
+
     let prompt = format!(
-        "You are a strict film editor inspecting {count} numbered stock-video candidate frames arranged in a contact sheet ({layout_desc}).\n\
+        "You are a strict documentary film editor inspecting {count} numbered stock-video candidate frames arranged in a contact sheet ({layout_desc}).\n\
          Evaluate how well each tile fits this voice-over moment:\n\
          - Spoken line: \"{spoken}\"\n\
          - Editorial role & mood: {:?} ({emotion})\n\
-         - Desired visual scene / metaphor: \"{desired_scene}\"{tags_section}\n\n\
+         - Desired visual scene / metaphor: \"{desired_scene}\"{topic_line}{tags_section}\n\n\
          Instructions for EVERY tile 1..={count}:\n\
          1. Write `visual_description` literally describing what you actually see in 4-8 words.\n\
-         2. Set `reject`: true if the tile is a solid green/blue chroma screen, stock watermark/subscribe button, heavy text graphic, cartoon clipart, coffee machine / espresso maker / kitchen appliance, dilapidated abandoned ruins, unrelated vehicles/fire engines, or completely unrelated homonym (e.g. volcano, berries, cake, coffee cup, unrelated chef/portrait).\n\
-         3. Never mistake kitchen appliances (coffee/espresso machines) or random household furniture for server racks or hardware.\n\
-         4. Assign integer `score` 1-10 strictly: 8-10 ONLY if the tile is clean, cinematic, and unmistakably matches BOTH the visual metaphor/subject AND mood; 6-7 if generic or borderline; 1-5 (or reject=true) if unrelated person (e.g. random smiling face, chef, angry portrait when mood is calm), wrong setting, ambiguous, volcano/food/coffee/ruins/green screen/text overlay.\n\
+         2. Prefer REAL live-action camera footage (real people, hands, hardware, desks, servers, electronics) fitting the documentary topic.\n\
+         3. Set `reject`: true for solid green/blue chroma screens, watermarks/subscribe buttons, heavy text/HUD templates, cartoon clipart, 3D icons (padlocks, Matrix binary rain, generic neon tunnels), digital timers/countdowns, medical ECG waveforms, unrelated bridges/landscapes/storm clouds disconnected from the topic, coffee/espresso machines, wine/food, abandoned ruins, or unrelated homonyms.\n\
+         4. Never mistake kitchen appliances (coffee/espresso machines) or household furniture for server racks or hardware. When the documentary topic is servers, coding, or hardware, penalize or reject generic hand-held smartphone clips or household gadgets (e.g. portable fans) unless the spoken line explicitly discusses phones.\n\
+         5. Anti-inflation scoring 1-10: most random tiles must score 3-7. Score 5-6 for average/generic clips; 8 ONLY for clean real-camera footage clearly matching BOTH the scene AND documentary topic; 9-10 ONLY for exceptional cinematic real-footage matches; 1-4 (or reject=true) for clipart/3D icons/timers/off-topic scenes.\n\
          Return ONLY valid JSON matching the schema.",
         cue.role
     );
@@ -345,7 +354,7 @@ pub fn rank_indices_from_judgments(
         .collect()
 }
 
-/// Selects ranked candidates preferring high-quality scores (>= preferred_score) without padding sequences with mediocre clips.
+/// Selects ranked candidates preferring high-quality scores (>= preferred_score) without diluting good clips with mediocre ones.
 pub fn select_ranked_candidates(
     judgments: &[TileJudgment],
     total: usize,
@@ -364,10 +373,9 @@ pub fn select_ranked_candidates(
         .cloned()
         .collect();
 
-    let min_desired = needed.min(2);
-    if high_tier.len() >= min_desired {
+    if !high_tier.is_empty() {
         high_tier.into_iter().take(needed).collect()
     } else {
-        ranked.into_iter().take(min_desired).collect()
+        ranked.into_iter().take(1).collect()
     }
 }

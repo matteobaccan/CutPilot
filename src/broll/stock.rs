@@ -114,6 +114,23 @@ const PIXABAY_JUNK_TAGS: &[&str] = &[
     "subscribe",
     "like button",
     "lower third",
+    "countdown",
+    "timer",
+    "clock countdown",
+    "ecg",
+    "ekg",
+    "electrocardiogram",
+    "heartbeat",
+    "dental",
+    "padlock",
+    "lock icon",
+    "binary code",
+    "matrix",
+    "hud",
+    "intro template",
+    "outro",
+    "transition",
+    "watermark",
 ];
 
 pub fn score_pixabay_hit(
@@ -135,9 +152,19 @@ pub fn score_pixabay_hit(
 
     let dur = hit.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0);
     let dur_bonus = if dur >= needed_duration { 1 } else { 0 };
+    let type_bonus = match hit.get("type").and_then(|v| v.as_str()) {
+        Some("film") => 2,
+        Some("animation") => -3,
+        _ => 0,
+    };
+    let id_bonus = match hit.get("id").and_then(|v| v.as_i64()) {
+        Some(id) if id >= 50_000 => 1,
+        _ => 0,
+    };
+    let quality_bonus = type_bonus + id_bonus;
 
     if tags_raw.is_empty() {
-        return Some(dur_bonus);
+        return Some(dur_bonus + quality_bonus);
     }
 
     let hit_tokens: HashSet<String> = tags_raw
@@ -157,7 +184,7 @@ pub fn score_pixabay_hit(
     let cue_matches = hit_tokens.intersection(&cue_tokens).count() as i32;
 
     if topic_tags.is_empty() {
-        return Some(cue_matches * 2 + dur_bonus);
+        return Some(cue_matches * 2 + dur_bonus + quality_bonus);
     }
 
     let topic_set: HashSet<String> = topic_tags
@@ -172,7 +199,7 @@ pub fn score_pixabay_hit(
         return None;
     }
 
-    Some(topic_matches * 3 + cue_matches * 2 + dur_bonus)
+    Some(topic_matches * 3 + cue_matches * 2 + dur_bonus + quality_bonus)
 }
 
 fn matches_orientation(width: u64, height: u64, orientation: Orientation) -> bool {
@@ -513,7 +540,7 @@ impl PixabayProvider {
             if out.len() >= limit {
                 break;
             }
-            collect_from_query(self, q, 2, &mut out, &mut seen_ids);
+            collect_from_query(self, q, 3, &mut out, &mut seen_ids);
         }
 
         if out.len() < limit {
@@ -593,11 +620,7 @@ impl PixabayProvider {
         best.map(|(url, _)| url)
     }
 
-    fn fetch_hits_with_pacing(&mut self, query: &str) -> Option<Vec<Value>> {
-        let cache_key = query.trim().to_ascii_lowercase();
-        if let Some(cached) = self.search_cache.get(&cache_key) {
-            return Some(cached.clone());
-        }
+    fn send_pixabay_query(&mut self, query: &str, video_type: &str) -> Option<Vec<Value>> {
         if self.rate_limited {
             return None;
         }
@@ -612,14 +635,19 @@ impl PixabayProvider {
             }
         }
 
+        let params = [
+            ("key", self.api_key.as_str()),
+            ("q", query),
+            ("per_page", "15"),
+            ("video_type", video_type),
+            ("safesearch", "true"),
+            ("order", "popular"),
+        ];
+
         let mut resp = self
             .client
             .get(&self.search_url)
-            .query(&[
-                ("key", self.api_key.as_str()),
-                ("q", query),
-                ("per_page", "15"),
-            ])
+            .query(&params)
             .send()
             .ok()?;
         self.last_request = Some(Instant::now());
@@ -636,16 +664,7 @@ impl PixabayProvider {
                     .clamp(2, 15);
                 thread::sleep(Duration::from_secs(wait_secs));
 
-                if let Ok(retry_resp) = self
-                    .client
-                    .get(&self.search_url)
-                    .query(&[
-                        ("key", self.api_key.as_str()),
-                        ("q", query),
-                        ("per_page", "15"),
-                    ])
-                    .send()
-                {
+                if let Ok(retry_resp) = self.client.get(&self.search_url).query(&params).send() {
                     self.last_request = Some(Instant::now());
                     resp = retry_resp;
                 } else {
@@ -678,11 +697,27 @@ impl PixabayProvider {
         let Ok(data) = resp.json::<Value>() else {
             return None;
         };
-        let hits = data
-            .get("hits")
-            .and_then(|h| h.as_array())
-            .cloned()
-            .unwrap_or_default();
+        Some(
+            data.get("hits")
+                .and_then(|h| h.as_array())
+                .cloned()
+                .unwrap_or_default(),
+        )
+    }
+
+    fn fetch_hits_with_pacing(&mut self, query: &str) -> Option<Vec<Value>> {
+        let cache_key = query.trim().to_ascii_lowercase();
+        if let Some(cached) = self.search_cache.get(&cache_key) {
+            return Some(cached.clone());
+        }
+
+        let mut hits = self.send_pixabay_query(query, "film")?;
+        if hits.is_empty() && !self.is_loopback && !self.rate_limited {
+            if let Some(fallback_hits) = self.send_pixabay_query(query, "all") {
+                hits = fallback_hits;
+            }
+        }
+
         self.search_cache.insert(cache_key, hits.clone());
         Some(hits)
     }

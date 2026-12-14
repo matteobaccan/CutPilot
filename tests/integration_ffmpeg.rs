@@ -493,3 +493,137 @@ fn test_ffmpeg_dual_impact_dark_and_rsvp_white_and_vision_grid() {
     assert_eq!(grid_info.width, 640);
     assert_eq!(grid_info.height, 360);
 }
+
+#[test]
+fn test_ffmpeg_contiguous_broll_sequence_has_no_flash() {
+    let (ffmpeg_bin, _) = ensure_ffmpeg().expect("ffmpeg installed");
+    let dir = TempDir::new().unwrap();
+
+    let base_video = dir.path().join("blue_base.mp4");
+    let out_video = dir.path().join("contiguous_out.mp4");
+
+    let st_base = Command::new(&ffmpeg_bin)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=640x360:r=24.9901:d=6",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:d=6",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&base_video)
+        .status()
+        .expect("generate base blue video");
+    assert!(st_base.success());
+
+    let mut clip_paths = Vec::new();
+    for (idx, color) in ["red", "green", "yellow"].iter().enumerate() {
+        let clip = dir.path().join(format!("clip_{idx}.mp4"));
+        let st = Command::new(&ffmpeg_bin)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={color}:s=640x360:r=30:d=2"),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&clip)
+            .status()
+            .expect("generate 30fps broll clip");
+        assert!(st.success());
+        clip_paths.push(clip);
+    }
+
+    let base_info = probe_video(&base_video).unwrap();
+    let seq = vec![
+        ResolvedBroll {
+            cue: BrollCue {
+                start: 1.0,
+                end: 2.0,
+                kind: CueKind::Video,
+                concept: "red".to_string(),
+                ..Default::default()
+            },
+            source: BrollSource::Local,
+            file_path: clip_paths[0].clone(),
+            clip_start: 0.0,
+            credit: None,
+            visual_note: None,
+        },
+        ResolvedBroll {
+            cue: BrollCue {
+                start: 2.0,
+                end: 3.0,
+                kind: CueKind::Video,
+                concept: "green".to_string(),
+                ..Default::default()
+            },
+            source: BrollSource::Local,
+            file_path: clip_paths[1].clone(),
+            clip_start: 0.0,
+            credit: None,
+            visual_note: None,
+        },
+        ResolvedBroll {
+            cue: BrollCue {
+                start: 3.0,
+                end: 4.0,
+                kind: CueKind::Video,
+                concept: "yellow".to_string(),
+                ..Default::default()
+            },
+            source: BrollSource::Local,
+            file_path: clip_paths[2].clone(),
+            clip_start: 0.0,
+            credit: None,
+            visual_note: None,
+        },
+    ];
+
+    let opts = ComposeOptions {
+        preset: "ultrafast",
+        ..Default::default()
+    };
+    compose_video_with_options(&base_video, &base_info, &seq, &out_video, &opts).unwrap();
+
+    // Verifica assenza di flash blu alle giunture (1.92..2.08 e 2.92..3.08)
+    for step in 0..=8 {
+        let t1 = 1.92 + (step as f64) * 0.02;
+        let (r1, g1, b1) = sample_top_center_rgb(&ffmpeg_bin, &out_video, t1);
+        assert!(
+            !(b1 > 120 && r1 < 60 && g1 < 60),
+            "flash del video base rilevato alla giuntura 2.0s (t={t1:.2}s): ({r1},{g1},{b1})"
+        );
+
+        let t2 = 2.92 + (step as f64) * 0.02;
+        let (r2, g2, b2) = sample_top_center_rgb(&ffmpeg_bin, &out_video, t2);
+        assert!(
+            !(b2 > 120 && r2 < 60 && g2 < 60),
+            "flash del video base rilevato alla giuntura 3.0s (t={t2:.2}s): ({r2},{g2},{b2})"
+        );
+    }
+
+    let (r_before, g_before, b_before) = sample_top_center_rgb(&ffmpeg_bin, &out_video, 0.5);
+    assert!(b_before > 180 && r_before < 50 && g_before < 50);
+    let (r_after, g_after, b_after) = sample_top_center_rgb(&ffmpeg_bin, &out_video, 4.5);
+    assert!(b_after > 180 && r_after < 50 && g_after < 50);
+}

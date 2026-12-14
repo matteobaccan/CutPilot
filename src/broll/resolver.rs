@@ -5,10 +5,40 @@ use tempfile::TempDir;
 
 use crate::broll::local::LocalBrollProvider;
 use crate::broll::stock::{PexelsProvider, PixabayProvider};
-use crate::models::{BrollCue, BrollSource, CueKind, Orientation, ResolvedBroll};
+use crate::models::{BrollCue, BrollSource, CueKind, EditorialRole, Orientation, ResolvedBroll};
 use crate::vision::{
     judge_candidates_with_vision_and_tags, select_ranked_candidates, VisionConfig,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipPacing {
+    Adaptive { max_clips: usize },
+    Fixed(usize),
+}
+
+/// Computes the adaptive number of clips for a video B-roll cue based on editorial role and duration.
+pub fn adaptive_target_clips_for_cue(cue: &BrollCue, max_clips: usize) -> usize {
+    let dur = (cue.end - cue.start).max(0.1);
+    let max_by_dur = ((dur / 1.2).floor() as usize).max(1);
+    let role_target = match cue.role {
+        EditorialRole::Contrast => {
+            if dur >= 2.6 {
+                2
+            } else {
+                1
+            }
+        }
+        EditorialRole::Allusion => {
+            if dur >= 3.4 {
+                2
+            } else {
+                1
+            }
+        }
+        _ => 1,
+    };
+    role_target.min(max_clips.max(1)).min(max_by_dur).max(1)
+}
 
 pub struct BrollResolver {
     pub local_provider: Option<LocalBrollProvider>,
@@ -180,21 +210,21 @@ impl BrollResolver {
         }
     }
 
-    pub fn resolve_all_with_sequence(
+    /// Resolves all cues using either adaptive role-based pacing or a fixed number of clips per cue.
+    pub fn resolve_all_with_pacing(
         &mut self,
         cues: &[BrollCue],
         orientation: Orientation,
-        clips_per_video: usize,
+        pacing: ClipPacing,
     ) -> (Vec<ResolvedBroll>, Vec<BrollCue>) {
         let mut resolved = Vec::new();
         let mut missed = Vec::new();
-        let target_clips = clips_per_video.max(1);
 
         for cue in cues {
             if cue.kind == CueKind::Slide {
                 let label = match cue.role {
-                    crate::models::EditorialRole::ImpactWord => "Impact",
-                    crate::models::EditorialRole::StrongAnswer => "RSVP",
+                    EditorialRole::ImpactWord => "Impact",
+                    EditorialRole::StrongAnswer => "RSVP",
                     _ => "Slide",
                 };
                 resolved.push(ResolvedBroll {
@@ -209,8 +239,13 @@ impl BrollResolver {
             }
 
             let total_dur = (cue.end - cue.start).max(0.1);
-            let max_by_dur = ((total_dur / 0.9).floor() as usize).max(1);
-            let effective_target = target_clips.min(max_by_dur);
+            let effective_target = match pacing {
+                ClipPacing::Adaptive { max_clips } => adaptive_target_clips_for_cue(cue, max_clips),
+                ClipPacing::Fixed(n) => {
+                    let max_by_dur = ((total_dur / 0.9).floor() as usize).max(1);
+                    n.max(1).min(max_by_dur)
+                }
+            };
 
             let mut clips = Vec::new();
             if let Some(local) = self.local_provider.as_mut() {
@@ -272,6 +307,15 @@ impl BrollResolver {
         }
 
         (resolved, missed)
+    }
+
+    pub fn resolve_all_with_sequence(
+        &mut self,
+        cues: &[BrollCue],
+        orientation: Orientation,
+        clips_per_video: usize,
+    ) -> (Vec<ResolvedBroll>, Vec<BrollCue>) {
+        self.resolve_all_with_pacing(cues, orientation, ClipPacing::Fixed(clips_per_video))
     }
 
     pub fn resolve_all(

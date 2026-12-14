@@ -74,6 +74,24 @@ fn format_fps_str(fps: f64) -> String {
     }
 }
 
+/// Groups consecutive B-roll video indices whose cue intervals are contiguous (<= 0.06s gap).
+pub fn group_contiguous_broll_runs(video_brolls: &[&ResolvedBroll]) -> Vec<Vec<usize>> {
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    for i in 0..video_brolls.len() {
+        let attach_to_prev = runs
+            .last()
+            .and_then(|r| r.last().copied())
+            .map(|prev| (video_brolls[i].cue.start - video_brolls[prev].cue.end).abs() <= 0.06)
+            .unwrap_or(false);
+        if attach_to_prev {
+            runs.last_mut().expect("last run").push(i);
+        } else {
+            runs.push(vec![i]);
+        }
+    }
+    runs
+}
+
 pub fn compute_punch_in_intervals(
     video_duration: f64,
     resolved_broll: &[ResolvedBroll],
@@ -178,27 +196,72 @@ pub fn build_compose_filtergraph_with_options(
     }
 
     let mut current_label = "v0".to_string();
+    let fps = video_info.fps.max(1.0);
+    let tail_pad = ((1.0 / fps) * 4.0).max(0.15);
 
-    for (i, item) in video_brolls.iter().enumerate() {
-        let input_idx = i + 1;
-        let cue = &item.cue;
-        let dur = (cue.end - cue.start).max(0.1);
-        let b_label = format!("b{i}");
-        let next_label = format!("v{}", i + 1);
+    for (run_idx, run) in group_contiguous_broll_runs(&video_brolls)
+        .into_iter()
+        .enumerate()
+    {
+        if run.len() == 1 {
+            let idx = run[0];
+            let item = video_brolls[idx];
+            let input_idx = idx + 1;
+            let cue = &item.cue;
+            let dur = (cue.end - cue.start).max(0.1);
+            let trim_dur = dur + tail_pad;
+            let b_label = format!("b{idx}");
+            let next_label = format!("vrun{run_idx}");
 
-        lines.push(format!(
-            "[{input_idx}:v]trim=start={:.3}:duration={dur:.3},\
-             setpts=PTS-STARTPTS+{:.3}/TB,\
-             scale={w}:{h}:force_original_aspect_ratio=increase,\
-             crop={w}:{h},fps={fps_str},setsar=1,format=yuv420p[{b_label}]",
-            item.clip_start, cue.start
-        ));
-        lines.push(format!(
-            "[{current_label}][{b_label}]overlay=0:0:\
-             enable='between(t,{:.3},{:.3})':eof_action=pass[{next_label}]",
-            cue.start, cue.end
-        ));
-        current_label = next_label;
+            lines.push(format!(
+                "[{input_idx}:v]fps={fps_str},scale={w}:{h}:force_original_aspect_ratio=increase,\
+                 crop={w}:{h},setsar=1,format=yuv420p,trim=start={:.3}:duration={trim_dur:.3},\
+                 setpts=PTS-STARTPTS+{:.3}/TB[{b_label}]",
+                item.clip_start, cue.start
+            ));
+            lines.push(format!(
+                "[{current_label}][{b_label}]overlay=0:0:\
+                 enable='between(t,{:.3},{:.3})':eof_action=repeat[{next_label}]",
+                cue.start, cue.end
+            ));
+            current_label = next_label;
+        } else {
+            let run_start = video_brolls[run[0]].cue.start;
+            let run_end = video_brolls[*run.last().expect("non-empty run")].cue.end;
+            let mut concat_inputs = String::new();
+
+            for (pos, &idx) in run.iter().enumerate() {
+                let item = video_brolls[idx];
+                let input_idx = idx + 1;
+                let cue = &item.cue;
+                let dur = (cue.end - cue.start).max(0.1);
+                let trim_dur = if pos + 1 == run.len() {
+                    dur + tail_pad
+                } else {
+                    dur
+                };
+                let b_label = format!("b{idx}");
+                lines.push(format!(
+                    "[{input_idx}:v]fps={fps_str},scale={w}:{h}:force_original_aspect_ratio=increase,\
+                     crop={w}:{h},setsar=1,format=yuv420p,trim=start={:.3}:duration={trim_dur:.3},\
+                     setpts=PTS-STARTPTS[{b_label}]",
+                    item.clip_start
+                ));
+                concat_inputs.push_str(&format!("[{b_label}]"));
+            }
+
+            let seq_label = format!("seq{run_idx}");
+            let next_label = format!("vrun{run_idx}");
+            let k = run.len();
+            lines.push(format!(
+                "{concat_inputs}concat=n={k}:v=1:a=0,setpts=PTS-STARTPTS+{run_start:.3}/TB[{seq_label}]"
+            ));
+            lines.push(format!(
+                "[{current_label}][{seq_label}]overlay=0:0:\
+                 enable='between(t,{run_start:.3},{run_end:.3})':eof_action=repeat[{next_label}]"
+            ));
+            current_label = next_label;
+        }
     }
 
     match options.slide_style {

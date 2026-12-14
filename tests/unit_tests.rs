@@ -5,14 +5,16 @@ use std::path::Path;
 use std::thread;
 
 use autovideo::broll::{
-    build_stock_search_queries, score_pixabay_hit, BrollResolver, LocalBrollProvider,
-    PexelsProvider, PixabayProvider,
+    adaptive_target_clips_for_cue, build_stock_search_queries, score_pixabay_hit, BrollResolver,
+    LocalBrollProvider, PexelsProvider, PixabayProvider,
 };
-use autovideo::composer::{compute_punch_in_intervals, escape_ffmpeg_filter_path};
+use autovideo::composer::{
+    compute_punch_in_intervals, escape_ffmpeg_filter_path, group_contiguous_broll_runs,
+};
 use autovideo::director::{
-    align_text_to_words, build_numbered_lines, clean_impact_word, curate_dramaturgy_beats,
-    is_valid_strong_answer, partition_into_acts, pass1_act_schema, pass2_video_shots_schema,
-    NarrativeBeat,
+    align_complete_statement, align_text_to_words, build_numbered_lines, clean_impact_word,
+    curate_dramaturgy_beats, is_valid_strong_answer, partition_into_acts, pass1_act_schema,
+    pass2_video_shots_schema, NarrativeBeat,
 };
 use autovideo::models::{
     BrollCue, BrollSource, CueKind, EditorialRole, Orientation, ResolvedBroll, Transcript,
@@ -1044,6 +1046,56 @@ fn test_subtitles_and_escape_ffmpeg_path() {
     )
     .expect("tech hit accepted");
     assert!(good_score >= 6);
+
+    for junk in [
+        "countdown, timer, numbers, computer",
+        "ecg, heartbeat, monitor, computer",
+        "padlock, security, 3d, computer",
+        "matrix, binary code, green, computer",
+    ] {
+        assert!(
+            score_pixabay_hit(&json!({"tags": junk, "duration": 10}), &cue_ref, &tech_tags, 3.0)
+                .is_none(),
+            "expected junk rejected: {junk}"
+        );
+    }
+
+    let film_score = score_pixabay_hit(
+        &json!({"id": 80_000, "type": "film", "tags": "coding, computer", "duration": 10}),
+        &cue_ref,
+        &tech_tags,
+        3.0,
+    )
+    .unwrap();
+    let anim_score = score_pixabay_hit(
+        &json!({"id": 80_000, "type": "animation", "tags": "coding, computer", "duration": 10}),
+        &cue_ref,
+        &tech_tags,
+        3.0,
+    )
+    .unwrap();
+    assert!(film_score > anim_score);
+
+    let make_broll = |start: f64, end: f64| ResolvedBroll {
+        cue: BrollCue {
+            start,
+            end,
+            kind: CueKind::Video,
+            ..Default::default()
+        },
+        source: BrollSource::Local,
+        file_path: std::path::PathBuf::new(),
+        clip_start: 0.0,
+        credit: None,
+        visual_note: None,
+    };
+    let r1 = make_broll(1.0, 2.5);
+    let r2 = make_broll(2.5, 4.0);
+    let r3 = make_broll(10.0, 12.0);
+    assert_eq!(
+        group_contiguous_broll_runs(&[&r1, &r2, &r3]),
+        vec![vec![0, 1], vec![2]]
+    );
 }
 
 #[test]
@@ -1289,12 +1341,20 @@ fn test_director_think_stripping_transcript_json_vision_and_impact() {
     );
     assert_eq!(clean_impact_word("Una parola nera 'GRAZIE'", "Grazie."), None);
     assert_eq!(clean_impact_word("ANDATA", "Ci racconti com'è andata?"), None);
+    assert_eq!(clean_impact_word("macchina", "una macchina con le risorse limitate"), None);
+    assert_eq!(clean_impact_word("mancante", "in quanto mancante attualmente"), None);
+    assert_eq!(
+        clean_impact_word("macchina con risorse limitate", "una macchina con le risorse limitate"),
+        Some("Macchina con risorse limitate".to_string())
+    );
 
     let p1_schema = pass1_act_schema(10, 21);
     assert_eq!(
         p1_schema["required"],
         json!(["theme", "tone", "video_scenes", "strong_answer", "impact_word"])
     );
+    assert_eq!(p1_schema["properties"]["video_scenes"]["minItems"], 2);
+    assert_eq!(p1_schema["properties"]["video_scenes"]["maxItems"], 3);
     assert_eq!(
         p1_schema["properties"]["video_scenes"]["items"]["properties"]["line_id"]["minimum"],
         10
@@ -1409,7 +1469,7 @@ fn test_director_think_stripping_transcript_json_vision_and_impact() {
     assert_eq!(curated_closing.len(), 1);
     assert!(curated_closing[0].spoken_excerpt.contains("Sicuramente"));
 
-    // 9. select_ranked_candidates preferisce >= 8/10 senza forzare 3 clip con 7/10
+    // 9. select_ranked_candidates preferisce >= 8/10 senza diluire con clip mediocri
     let make_judgments = |scores: &[u8]| -> Vec<TileJudgment> {
         scores
             .iter()
@@ -1438,15 +1498,127 @@ fn test_director_think_stripping_transcript_json_vision_and_impact() {
     let sel_976 = select_ranked_candidates(&make_judgments(&[9, 7, 6]), 3, 3, 6, 8);
     assert_eq!(
         sel_976.iter().map(|(_, s, _)| *s).collect::<Vec<_>>(),
-        vec![9, 7]
+        vec![9]
     );
 
     let sel_776 = select_ranked_candidates(&make_judgments(&[7, 7, 6]), 3, 3, 6, 8);
     assert_eq!(
         sel_776.iter().map(|(_, s, _)| *s).collect::<Vec<_>>(),
-        vec![7, 7]
+        vec![7]
     );
 
     let sel_54 = select_ranked_candidates(&make_judgments(&[5, 4]), 2, 3, 6, 8);
     assert!(sel_54.is_empty());
+
+    // 10. adaptive_target_clips_for_cue scala 1-2 clip in base a ruolo editoriale e durata
+    let make_role_cue = |role: EditorialRole, start: f64, end: f64| BrollCue {
+        start,
+        end,
+        kind: CueKind::Video,
+        role,
+        ..Default::default()
+    };
+    assert_eq!(
+        adaptive_target_clips_for_cue(&make_role_cue(EditorialRole::Emotion, 0.0, 3.5), 2),
+        1
+    );
+    assert_eq!(
+        adaptive_target_clips_for_cue(&make_role_cue(EditorialRole::Contrast, 0.0, 3.2), 2),
+        2
+    );
+    assert_eq!(
+        adaptive_target_clips_for_cue(&make_role_cue(EditorialRole::Contrast, 0.0, 2.2), 2),
+        1
+    );
+    assert_eq!(
+        adaptive_target_clips_for_cue(&make_role_cue(EditorialRole::Allusion, 0.0, 3.6), 2),
+        2
+    );
+    assert_eq!(
+        adaptive_target_clips_for_cue(&make_role_cue(EditorialRole::Allusion, 0.0, 2.8), 2),
+        1
+    );
+
+    // 11. Validazione affermazioni complete + align_complete_statement + card scura multi-parola
+    assert!(!is_valid_strong_answer(
+        "modo che sia compilato su processori ARM, che è appunto il",
+        129.8,
+        200.0
+    ));
+    assert!(!is_valid_strong_answer(
+        "usare una struttura molto meno",
+        188.0,
+        200.0
+    ));
+    assert!(!is_valid_strong_answer(
+        "Sicuramente è più efficiente PHP,",
+        71.8,
+        200.0
+    ));
+    assert!(is_valid_strong_answer(
+        "Sicuramente è più efficiente PHP.",
+        71.8,
+        200.0
+    ));
+
+    let stmt_tr = Transcript {
+        language: "it".to_string(),
+        segments: vec![TranscriptSegment {
+            id: 0,
+            start: 186.0,
+            end: 193.5,
+            text: "Sicuramente sì, è un modo per de-ottimizzare la macchina, usare una struttura molto meno ottimizzata.".to_string(),
+            words: vec![
+                WordTimestamp { word: "Sicuramente".to_string(), start: 186.4, end: 187.0, probability: 1.0 },
+                WordTimestamp { word: "sì,".to_string(), start: 187.0, end: 187.3, probability: 1.0 },
+                WordTimestamp { word: "è".to_string(), start: 187.3, end: 187.4, probability: 1.0 },
+                WordTimestamp { word: "un".to_string(), start: 187.4, end: 187.6, probability: 1.0 },
+                WordTimestamp { word: "modo".to_string(), start: 187.6, end: 187.9, probability: 1.0 },
+                WordTimestamp { word: "per".to_string(), start: 187.9, end: 188.1, probability: 1.0 },
+                WordTimestamp { word: "de-ottimizzare".to_string(), start: 188.1, end: 188.9, probability: 1.0 },
+                WordTimestamp { word: "la".to_string(), start: 188.9, end: 189.1, probability: 1.0 },
+                WordTimestamp { word: "macchina,".to_string(), start: 189.1, end: 189.6, probability: 1.0 },
+                WordTimestamp { word: "usare".to_string(), start: 189.7, end: 190.1, probability: 1.0 },
+                WordTimestamp { word: "una".to_string(), start: 190.1, end: 190.3, probability: 1.0 },
+                WordTimestamp { word: "struttura".to_string(), start: 190.3, end: 190.8, probability: 1.0 },
+                WordTimestamp { word: "molto".to_string(), start: 190.8, end: 191.1, probability: 1.0 },
+                WordTimestamp { word: "meno".to_string(), start: 191.1, end: 191.4, probability: 1.0 },
+                WordTimestamp { word: "ottimizzata.".to_string(), start: 191.4, end: 192.2, probability: 1.0 },
+            ],
+        }],
+    };
+    let (st_s, st_e, st_txt) = align_complete_statement(
+        &stmt_tr,
+        "modo per de-ottimizzare la macchina",
+        187.6,
+        6.0,
+    )
+    .expect("align complete statement without truncation");
+    assert!(st_s <= 186.5 && st_e >= 189.5, "got {st_s}..{st_e}");
+    assert!(st_txt.starts_with("Sicuramente"), "expected full left recovery, got: {st_txt}");
+    assert!(!st_txt.ends_with(',') && !st_txt.ends_with("meno"), "got: {st_txt}");
+
+    let multi_impact = ResolvedBroll {
+        cue: BrollCue {
+            start: 10.0,
+            end: 12.1,
+            kind: CueKind::Slide,
+            role: EditorialRole::ImpactWord,
+            slide_text: Some("Macchina con risorse limitate".to_string()),
+            concept: "Macchina con risorse limitate".to_string(),
+            ..Default::default()
+        },
+        source: BrollSource::Slide,
+        file_path: std::path::PathBuf::new(),
+        clip_start: 0.0,
+        credit: None,
+        visual_note: None,
+    };
+    let multi_ass = dir.path().join("multi_impact.ass");
+    generate_rsvp_slides_ass(&[&multi_impact], None, &info_hd, &multi_ass).unwrap();
+    let multi_text = fs::read_to_string(&multi_ass).unwrap();
+    assert!(
+        multi_text.contains("ImpactWord,,0,0,0,,{\\fad(80,80)\\fs") && multi_text.contains("\\N"),
+        "expected scaled two-line ImpactWord card, got:\n{multi_text}"
+    );
 }

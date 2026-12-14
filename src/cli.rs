@@ -7,7 +7,7 @@ use colored::Colorize;
 use comfy_table::{presets::UTF8_FULL, Table};
 use tempfile::TempDir;
 
-use crate::broll::{BrollResolver, LocalBrollProvider};
+use crate::broll::{BrollResolver, ClipPacing, LocalBrollProvider};
 use crate::composer::{compose_video_with_options, ComposeOptions};
 use crate::config::Settings;
 use crate::director::{direct_edit_plan, DirectorOptions};
@@ -197,11 +197,11 @@ pub struct RunArgs {
     #[arg(long, default_value_t = -22.0, allow_negative_numbers = true)]
     pub bgm_volume: f64,
 
-    /// Durata minima di ogni B-roll (secondi; default: 2.0 standard, 2.7 youtube-punchy).
+    /// Durata minima di ogni B-roll (secondi; default: 2.0 standard, 2.2 youtube-punchy).
     #[arg(long)]
     pub min_broll: Option<f64>,
 
-    /// Durata massima di ogni B-roll (secondi; default: 3.0 standard, 4.2 youtube-punchy).
+    /// Durata massima di ogni B-roll (secondi; default: 3.2 standard, 3.8 youtube-punchy).
     #[arg(long)]
     pub max_broll: Option<f64>,
 
@@ -209,7 +209,7 @@ pub struct RunArgs {
     #[arg(long, default_value_t = 2.0)]
     pub min_gap: f64,
 
-    /// Numero di clip consecutive per ogni inserto video (default: 2 standard, 3 youtube-punchy).
+    /// Numero fisso di clip per inserto video (se omesso usa ritmo adattivo 1-2 clip per ruolo).
     #[arg(long)]
     pub broll_clips: Option<usize>,
 
@@ -297,11 +297,11 @@ pub struct ResolveArgs {
     #[arg(long)]
     pub local_only: bool,
 
-    /// Preset stile per il numero predefinito di clip in sequenza.
+    /// Preset stile per il limite massimo di clip nel ritmo adattivo.
     #[arg(long, value_enum, default_value_t = StylePreset::Standard)]
     pub preset: StylePreset,
 
-    /// Numero di clip consecutive per ogni inserto video (default: 2 standard, 3 youtube-punchy).
+    /// Numero fisso di clip per inserto video (se omesso usa ritmo adattivo 1-2 clip per ruolo).
     #[arg(long)]
     pub broll_clips: Option<usize>,
 
@@ -576,15 +576,20 @@ fn handle_run(args: RunArgs, settings: &Settings) -> Result<()> {
 
     let (default_slide, default_clips, default_min_broll, default_max_broll, default_punch_in) =
         match args.preset {
-            StylePreset::YoutubePunchy => (SlideStyle::Rsvp, 3usize, 2.7f64, 4.2f64, true),
-            StylePreset::Standard => (SlideStyle::Quote, 2usize, 2.0f64, 3.0f64, false),
+            StylePreset::YoutubePunchy => (SlideStyle::Rsvp, 2usize, 2.2f64, 3.8f64, true),
+            StylePreset::Standard => (SlideStyle::Quote, 2usize, 2.0f64, 3.2f64, false),
         };
 
     let active_slide_style: SlideStyle = args
         .slide_style
         .map(Into::into)
         .unwrap_or(default_slide);
-    let active_broll_clips = args.broll_clips.unwrap_or(default_clips);
+    let active_pacing = match args.broll_clips {
+        Some(n) => ClipPacing::Fixed(n),
+        None => ClipPacing::Adaptive {
+            max_clips: default_clips,
+        },
+    };
     let active_min_broll = args.min_broll.unwrap_or(default_min_broll);
     let active_max_broll = args.max_broll.unwrap_or(default_max_broll);
     let active_punch_in =
@@ -795,15 +800,16 @@ fn handle_run(args: RunArgs, settings: &Settings) -> Result<()> {
                     .clone()
                     .or_else(|| settings.inga_bin.clone()),
                 vision_model: active_vision_model,
+                topic_tags: topic_tags.clone(),
                 ..VisionConfig::default()
             }));
         } else if !topic_tags.is_empty() {
             resolver.set_topic_tags(topic_tags.clone());
         }
-        let (res, missed) = resolver.resolve_all_with_sequence(
+        let (res, missed) = resolver.resolve_all_with_pacing(
             &cues,
             working_info.orientation(),
-            active_broll_clips,
+            active_pacing,
         );
         resolved = res;
         print_broll_table(&resolved, &missed);
@@ -948,17 +954,26 @@ fn handle_resolve(args: ResolveArgs, settings: &Settings) -> Result<()> {
         .broll_dir
         .unwrap_or_else(|| settings.broll_local_dir.clone());
     let default_clips = match args.preset {
-        StylePreset::YoutubePunchy => 3usize,
+        StylePreset::YoutubePunchy => 2usize,
         StylePreset::Standard => 2usize,
     };
-    let active_broll_clips = args.broll_clips.unwrap_or(default_clips);
+    let active_pacing = match args.broll_clips {
+        Some(n) => ClipPacing::Fixed(n),
+        None => ClipPacing::Adaptive {
+            max_clips: default_clips,
+        },
+    };
+    let pacing_label = match active_pacing {
+        ClipPacing::Adaptive { max_clips } => format!("ritmo adattivo max {max_clips}"),
+        ClipPacing::Fixed(n) => format!("{n} clip/video"),
+    };
 
     println!(
-        "{} {} ({} cue, {} clip/video)",
+        "{} {} ({} cue, {})",
         "Risoluzione clip B-roll per:".cyan().bold(),
         args.plan_json.display(),
         plan.broll_cues.len(),
-        active_broll_clips
+        pacing_label
     );
 
     let mut resolver = BrollResolver::from_config(
@@ -979,15 +994,16 @@ fn handle_resolve(args: ResolveArgs, settings: &Settings) -> Result<()> {
                 .clone()
                 .or_else(|| settings.inga_bin.clone()),
             vision_model,
+            topic_tags: plan.topic_tags.clone(),
             ..VisionConfig::default()
         }));
     } else if !plan.topic_tags.is_empty() {
         resolver.set_topic_tags(plan.topic_tags.clone());
     }
-    let (resolved, missed) = resolver.resolve_all_with_sequence(
+    let (resolved, missed) = resolver.resolve_all_with_pacing(
         &plan.broll_cues,
         plan.video_info.orientation(),
-        active_broll_clips,
+        active_pacing,
     );
     plan.resolved_broll = resolved;
 
