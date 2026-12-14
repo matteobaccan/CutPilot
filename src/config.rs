@@ -55,7 +55,7 @@ impl Settings {
                 .unwrap_or_else(|| PathBuf::from("assets/broll")),
             cache_dir: non_empty_env("CACHE_DIR")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(".autovideo_cache")),
+                .unwrap_or_else(|| PathBuf::from(".cutpilot_cache")),
             pexels_api_key: non_empty_env("PEXELS_API_KEY"),
             pixabay_api_key: non_empty_env("PIXABAY_API_KEY"),
             intro_video: non_empty_env("INTRO_VIDEO").map(PathBuf::from),

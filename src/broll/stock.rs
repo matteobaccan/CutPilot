@@ -250,7 +250,7 @@ fn is_loopback_url(search_url: &str) -> bool {
 
 fn build_stock_client(search_url: &str) -> Client {
     let mut builder = Client::builder()
-        .user_agent(concat!("autovideo/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("cutpilot/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30));
     if is_loopback_url(search_url) {
         builder = builder.no_proxy();

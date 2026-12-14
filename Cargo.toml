@@ -1,8 +1,9 @@
 [package]
-name = "autovideo"
+name = "cutpilot"
 version = "0.1.0"
 edition = "2021"
-description = "Automatic talking-head video editor in Rust with Whisper, Ollama, hybrid B-roll, optional jump-cut and subtitles."
+license = "MIT"
+description = "Local AI talking-head video editor in Rust with FFmpeg and Inga (jump-cut, 2-pass director, Vision B-roll, dual slides, and YouTube packaging)."
 
 [dependencies]
 anyhow = "1.0"

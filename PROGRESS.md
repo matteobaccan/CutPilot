@@ -1,4 +1,4 @@
-# Stato Avanzamento Progetto (`autovideo`)
+# Stato Avanzamento Progetto (CutPilot — ex `autovideo`)
 
 Ultimo aggiornamento: **2026-12-14**
 

@@ -1,15 +1,15 @@
 use std::path::Path;
 use std::process::Command;
 
-use autovideo::composer::{compose_video, compose_video_with_options, ComposeOptions};
-use autovideo::media::{ensure_ffmpeg, probe_video};
-use autovideo::models::{
+use cutpilot::composer::{compose_video, compose_video_with_options, ComposeOptions};
+use cutpilot::media::{ensure_ffmpeg, probe_video};
+use cutpilot::models::{
     BrollCue, BrollSource, CueKind, EditorialRole, HookClip, ResolvedBroll, SlideStyle, Transcript,
     TranscriptSegment, WordTimestamp,
 };
-use autovideo::silence::{compute_keep_intervals, cut_video_to_intervals, detect_silences};
-use autovideo::subtitles::generate_ass_subtitles;
-use autovideo::vision::build_candidate_grid_image;
+use cutpilot::silence::{compute_keep_intervals, cut_video_to_intervals, detect_silences};
+use cutpilot::subtitles::generate_ass_subtitles;
+use cutpilot::vision::build_candidate_grid_image;
 use tempfile::TempDir;
 
 fn sample_top_center_rgb(ffmpeg_bin: &Path, video_path: &Path, timestamp: f64) -> (u8, u8, u8) {

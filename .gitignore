@@ -1,5 +1,6 @@
-# Build Rust
+# Build Rust e pacchetti release
 /target/
+/dist/
 
 # Tool esterni locali (inga, ffmpeg, ffprobe)
 /tool/
@@ -8,6 +9,7 @@
 /video/
 /output/
 .autovideo_cache/
+.cutpilot_cache/
 
 # Configurazione locale con chiavi e percorsi
 .env

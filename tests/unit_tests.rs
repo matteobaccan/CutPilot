@@ -4,41 +4,41 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::thread;
 
-use autovideo::broll::{
+use cutpilot::broll::{
     adaptive_target_clips_for_cue, build_stock_search_queries, score_pixabay_hit, BrollResolver,
     LocalBrollProvider, PexelsProvider, PixabayProvider,
 };
-use autovideo::composer::{
+use cutpilot::composer::{
     compute_punch_in_intervals, escape_ffmpeg_filter_path, group_contiguous_broll_runs,
 };
-use autovideo::director::{
+use cutpilot::director::{
     align_complete_statement, align_text_to_words, build_numbered_lines, clean_impact_word,
     curate_dramaturgy_beats, curate_dramaturgy_beats_with_density, is_valid_strong_answer,
     parse_hook_range, partition_into_acts, pass1_act_schema, pass1_act_schema_with_density,
     pass2_video_shots_schema, select_best_hook_clip, DirectorDensity, NarrativeBeat,
 };
-use autovideo::media::{
+use cutpilot::media::{
     compute_packaging_gain_db, parse_volumedetect_output, AudioVolumeStats,
 };
-use autovideo::models::{
+use cutpilot::models::{
     BrollCue, BrollSource, CueKind, EditPlan, EditorialRole, Orientation, ResolvedBroll,
     Transcript, TranscriptSegment, VideoInfo, WordTimestamp,
 };
-use autovideo::planner::{
+use cutpilot::planner::{
     align_slide_cues_after_speech, broll_cues_json_schema, broll_cues_json_schema_with_bounds,
     ensure_balanced_slide_mix, extract_json_payload, infer_topic_tags, plan_broll_cues,
     sanitize_stock_queries, sync_rsvp_slides_to_transcript, validate_and_normalize_cues,
 };
-use autovideo::vision::{
+use cutpilot::vision::{
     parse_vision_judgments, rank_indices_from_judgments, select_ranked_candidates, TileJudgment,
 };
-use autovideo::silence::{compute_keep_intervals, parse_silencedetect_output};
-use autovideo::subtitles::{
+use cutpilot::silence::{compute_keep_intervals, parse_silencedetect_output};
+use cutpilot::subtitles::{
     build_subtitle_cues, format_ass_timestamp, generate_ass_subtitles, generate_rsvp_slides_ass,
     generate_slides_ass, generate_srt_subtitles, generate_srt_subtitles_with_offset,
     load_srt_transcript,
 };
-use autovideo::transcribe::parse_inga_transcript_json;
+use cutpilot::transcribe::parse_inga_transcript_json;
 use serde_json::json;
 use tempfile::TempDir;
 

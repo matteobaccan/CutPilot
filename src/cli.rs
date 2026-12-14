@@ -27,7 +27,7 @@ use crate::vision::VisionConfig;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "autovideo",
+    name = "cutpilot",
     version,
     about = "Montaggio automatico per video parlato: tagli silenzi, B-roll ibridi e sottotitoli in locale.",
     arg_required_else_help = true
@@ -1397,7 +1397,7 @@ fn handle_check(settings: &Settings) {
 
     println!(
         "{}",
-        format!("autovideo v{} - Diagnostica Ambiente", env!("CARGO_PKG_VERSION")).bold()
+        format!("CutPilot v{} - Diagnostica Ambiente", env!("CARGO_PKG_VERSION")).bold()
     );
     println!("{table}");
 }
