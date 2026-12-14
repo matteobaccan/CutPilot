@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Target = "",
     [switch]$SkipTests,
@@ -10,7 +10,7 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 try {
-    # Auto-detect MSVC toolchain so Git/coreutils link.exe does not shadow Visual Studio's linker.
+    # Rilevamento automatico della toolchain MSVC così che link.exe di Git/coreutils non copra quello di Visual Studio.
     $vsRoots = @(
         "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC",
         "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC",
@@ -58,18 +58,18 @@ try {
     }
 
     if (-not $SkipTests) {
-        Write-Host "==> Running cargo test..." -ForegroundColor Cyan
+        Write-Host "==> Esecuzione cargo test..." -ForegroundColor Cyan
         cargo test
-        if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
+        if ($LASTEXITCODE -ne 0) { throw "cargo test fallito con exit code $LASTEXITCODE" }
     }
 
-    Write-Host "==> Building release binary..." -ForegroundColor Cyan
+    Write-Host "==> Compilazione binario release..." -ForegroundColor Cyan
     if ([string]::IsNullOrWhiteSpace($Target)) {
         cargo build --release
     } else {
         cargo build --release --target $Target
     }
-    if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed with exit code $LASTEXITCODE" }
+    if ($LASTEXITCODE -ne 0) { throw "cargo build --release fallito con exit code $LASTEXITCODE" }
 
     $binPath = if ([string]::IsNullOrWhiteSpace($Target)) {
         Join-Path $repoRoot "target\release\cutpilot.exe"
@@ -77,9 +77,9 @@ try {
         Join-Path $repoRoot "target\$Target\release\cutpilot.exe"
     }
     if (-not (Test-Path $binPath)) {
-        throw "Built binary not found at $binPath"
+        throw "Binario compilato non trovato in $binPath"
     }
-    Write-Host "Built: $binPath" -ForegroundColor Green
+    Write-Host "Compilato: $binPath" -ForegroundColor Green
 
     if ($Dist) {
         $archLabel = if ($Target -like "aarch64*") { "arm64" } else { "x86_64" }
@@ -102,7 +102,7 @@ try {
 
         Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
         Remove-Item $stageDir -Recurse -Force
-        Write-Host "Packaged: $zipPath" -ForegroundColor Green
+        Write-Host "Pacchetto creato: $zipPath" -ForegroundColor Green
     }
 } finally {
     Pop-Location

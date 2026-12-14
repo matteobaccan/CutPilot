@@ -63,7 +63,7 @@ fn main() {
 
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "x86_64".to_string());
     let Some(rc_exe) = find_rc_exe(&target_arch) else {
-        println!("cargo:warning=Windows SDK rc.exe not found; building cutpilot.exe without embedded icon.");
+        println!("cargo:warning=Windows SDK rc.exe non trovato; compilazione di cutpilot.exe senza icona incorporata.");
         return;
     };
 
@@ -77,7 +77,7 @@ fn main() {
     let icon_escaped = icon_path.to_string_lossy().replace('\\', "/");
     let rc_content = format!("1 ICON \"{icon_escaped}\"\n");
     if let Err(err) = fs::write(&rc_path, rc_content) {
-        println!("cargo:warning=Failed to write cutpilot.rc: {err}");
+        println!("cargo:warning=Impossibile scrivere cutpilot.rc: {err}");
         return;
     }
 
@@ -96,13 +96,13 @@ fn main() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let stdout = String::from_utf8_lossy(&out.stdout);
             println!(
-                "cargo:warning=rc.exe failed ({} {}); building without embedded icon.",
+                "cargo:warning=rc.exe ha fallito ({} {}); compilazione senza icona incorporata.",
                 stdout.trim(),
                 stderr.trim()
             );
         }
         Err(err) => {
-            println!("cargo:warning=Could not run rc.exe ({err}); building without embedded icon.");
+            println!("cargo:warning=Impossibile eseguire rc.exe ({err}); compilazione senza icona incorporata.");
         }
     }
 }

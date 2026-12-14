@@ -250,11 +250,11 @@ pub struct RunArgs {
     #[arg(long, conflicts_with = "no_hook")]
     pub hook_range: Option<String>,
 
-    /// Durata minima di ogni B-roll (secondi; default: 2.0 standard, 2.2 youtube-punchy).
+    /// Durata minima di ogni B-roll (secondi; default: 2.0 standard, 2.0 youtube-punchy).
     #[arg(long)]
     pub min_broll: Option<f64>,
 
-    /// Durata massima di ogni B-roll (secondi; default: 3.2 standard, 3.8 youtube-punchy).
+    /// Durata massima di ogni B-roll (secondi; default: 3.2 standard, 3.5 youtube-punchy).
     #[arg(long)]
     pub max_broll: Option<f64>,
 

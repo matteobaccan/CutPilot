@@ -104,7 +104,7 @@ const CLOSING_GREETING_TOKENS: &[&str] = &[
     "welcome",
 ];
 
-/// Validates that a StrongAnswer excerpt is a complete, substantive statement rather than a fragment, question, or greeting.
+/// Verifica che un estratto StrongAnswer sia un'affermazione completa e sostanziale (non un frammento, una domanda o un saluto).
 pub fn is_valid_strong_answer(spoken_excerpt: &str, start: f64, video_duration: f64) -> bool {
     let trimmed = spoken_excerpt.trim();
     if trimmed.is_empty() || trimmed.ends_with('?') || trimmed.ends_with(',') {
@@ -845,7 +845,7 @@ pub fn align_text_to_words(
     Some((start, end, phrase))
 }
 
-/// Aligns a target statement to a complete spoken clause or sentence without truncating mid-phrase or on commas.
+/// Allinea una frase target a una proposizione parlata completa evitando troncamenti a metà frase o su virgole.
 pub fn align_complete_statement(
     transcript: &Transcript,
     target_text: &str,
@@ -2094,7 +2094,7 @@ fn collect_transcript_excerpt(transcript: &Transcript, start: f64, end: f64) -> 
         .join(" ")
 }
 
-/// Parses a manual hook range like "71.8-75.3", "71.8..75.3", or "1:11.8-1:15.3".
+/// Analizza un intervallo manuale per il Cold Open come "71.8-75.3", "71.8..75.3" o "1:11.8-1:15.3".
 pub fn parse_hook_range(
     raw: &str,
     video_duration: f64,
@@ -2183,7 +2183,7 @@ fn apply_hook_audio_breath(
     }
 }
 
-/// Automatically selects a clean, impactful 2-4.5s cold-open clip from the body of the video.
+/// Seleziona automaticamente dal corpo del video una clip pulita e d'impatto (2-4.5s) per il Cold Open iniziale.
 pub fn select_best_hook_clip(
     transcript: &Transcript,
     cues: &[BrollCue],

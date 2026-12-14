@@ -23,40 +23,42 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - name: Checkout
+      - name: Checkout sorgenti
         uses: actions/checkout@v7
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Installa toolchain Rust 1.100
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100"
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Install FFmpeg (Linux)
+      - name: Installa FFmpeg (Linux)
         if: matrix.platform == 'linux'
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
-      - name: Install FFmpeg (macOS)
+      - name: Installa FFmpeg (macOS)
         if: matrix.platform == 'macos'
         run: brew install ffmpeg
 
-      - name: Install FFmpeg (Windows)
+      - name: Installa FFmpeg (Windows)
         if: matrix.platform == 'windows'
         run: choco install ffmpeg -y --no-progress
 
-      - name: Run tests
+      - name: Esecuzione test
         run: cargo test
 
-      - name: Build & package (Windows)
+      - name: Build e pacchetto release (Windows)
         if: matrix.platform == 'windows'
         shell: pwsh
         run: .\scripts\build.ps1 -SkipTests -Dist
 
-      - name: Build & package (macOS / Linux)
+      - name: Build e pacchetto release (macOS / Linux)
         if: matrix.platform != 'windows'
         run: chmod +x scripts/build.sh && ./scripts/build.sh --skip-tests --dist
 
-      - name: Upload release archive
+      - name: Caricamento artefatto release
         uses: actions/upload-artifact@v4
         with:
           name: cutpilot-${{ matrix.platform }}

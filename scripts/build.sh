@@ -28,11 +28,11 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      echo "Usage: $0 [--target <triple>] [--universal] [--skip-tests] [--dist]"
+      echo "Uso: $0 [--target <tripla>] [--universal] [--skip-tests] [--dist]"
       exit 0
       ;;
     *)
-      echo "Unknown option: $1" >&2
+      echo "Opzione non riconosciuta: $1" >&2
       exit 1
       ;;
   esac
@@ -54,17 +54,17 @@ case "$UNAME_M" in
 esac
 
 if [[ "$SKIP_TESTS" -eq 0 ]]; then
-  echo "==> Running cargo test..."
+  echo "==> Esecuzione cargo test..."
   cargo test
 fi
 
 BIN_PATH=""
 if [[ "$UNIVERSAL" -eq 1 ]]; then
   if [[ "$OS_NAME" != "macos" ]]; then
-    echo "--universal is only supported on macOS" >&2
+    echo "L'opzione --universal è supportata solo su macOS" >&2
     exit 1
   fi
-  echo "==> Building universal macOS binary (aarch64 + x86_64)..."
+  echo "==> Compilazione binario universale macOS (aarch64 + x86_64)..."
   rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null 2>&1 || true
   cargo build --release --target aarch64-apple-darwin
   cargo build --release --target x86_64-apple-darwin
@@ -76,21 +76,21 @@ if [[ "$UNIVERSAL" -eq 1 ]]; then
   BIN_PATH="$REPO_ROOT/target/universal-apple-darwin/release/cutpilot"
   ARCH_NAME="universal"
 elif [[ -n "$TARGET" ]]; then
-  echo "==> Building release binary for $TARGET..."
+  echo "==> Compilazione release per target $TARGET..."
   cargo build --release --target "$TARGET"
   BIN_PATH="$REPO_ROOT/target/$TARGET/release/cutpilot"
   if [[ "$TARGET" == aarch64* ]]; then ARCH_NAME="arm64"; elif [[ "$TARGET" == x86_64* ]]; then ARCH_NAME="x64"; fi
 else
-  echo "==> Building release binary..."
+  echo "==> Compilazione binario release..."
   cargo build --release
   BIN_PATH="$REPO_ROOT/target/release/cutpilot"
 fi
 
 if [[ ! -f "$BIN_PATH" ]]; then
-  echo "Built binary not found at $BIN_PATH" >&2
+  echo "Binario compilato non trovato in $BIN_PATH" >&2
   exit 1
 fi
-echo "Built: $BIN_PATH"
+echo "Compilato: $BIN_PATH"
 
 if [[ "$DIST" -eq 1 ]]; then
   PKG_NAME="cutpilot-${OS_NAME}-${ARCH_NAME}"
@@ -125,5 +125,5 @@ if [[ "$DIST" -eq 1 ]]; then
 
   tar -czf "$TAR_PATH" -C "$REPO_ROOT/dist" "$PKG_NAME"
   rm -rf "$STAGE_DIR"
-  echo "Packaged: $TAR_PATH"
+  echo "Pacchetto creato: $TAR_PATH"
 fi
